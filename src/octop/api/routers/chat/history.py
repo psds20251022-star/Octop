@@ -21,6 +21,12 @@ from octop.api.routers.chat.serialize import (
     _load_projected_thread_messages,
 )
 from octop.i18n import error_message
+from octop.infra.access.events import emit_thread_invalidation
+from octop.infra.access.thread_access import (
+    ThreadAccessResolver,
+    ThreadAction,
+    ThreadAudience,
+)
 from octop.infra.agents.security.hitl_session import parse_hitl_session_policy
 from octop.infra.agents.threads.artifact import thread_artifacts_payload
 from octop.infra.agents.threads.context_breakdown import SEGMENT_KEYS, compute_context_breakdown
@@ -28,8 +34,10 @@ from octop.infra.agents.threads.fork import fork_dashboard_thread
 from octop.infra.agents.workspace.dir import agent_facing_workspace_dir_from_config
 from octop.infra.errors import ErrorCode, OctopError
 from octop.infra.gateway.hitl.coordinator import pending_hitl_payload
-from octop.infra.gateway.threads import ThreadRegistry, thread_row_has_messages, thread_visible_to
+from octop.infra.gateway.threads import ThreadRegistry, thread_row_has_messages
 from octop.infra.history.trajectory.service import TrajectoryService
+from octop.infra.history.visibility import ThreadViewFilter
+from octop.infra.security.redact import redact_secrets
 from octop.infra.utils.locale import resolve_request_locale
 
 router = APIRouter()
@@ -193,6 +201,37 @@ def _agent_facing_workspace_dir(server: Any, agent_id: str) -> Path:
     return resolve_agent_workspace_dir(server, agent_id)
 
 
+def _thread_resolver(server: Any) -> ThreadAccessResolver:
+    return ThreadAccessResolver.from_server(server)
+
+
+def _resolve_thread_access(
+    server: Any,
+    agent_id: str,
+    thread_id: str,
+    user: Any,
+    as_user: int | None,
+    *,
+    row: Any | None = None,
+    agent_row: Any | None = None,
+) -> Any:
+    resolver = _thread_resolver(server)
+    if agent_row is None:
+        agent_row = require_agent_row(agent_id, user=user, as_user=as_user, server=server)
+    if row is None:
+        row = server.app_runtime.gateway.thread_registry.get_thread(thread_id)
+    if row is None or row.agent_id != agent_id:
+        raise OctopError(ErrorCode.AGENT_NOT_FOUND, f"thread {thread_id!r} not found")
+    return resolver.resolve(
+        agent_id=agent_id,
+        thread_id=thread_id,
+        user=user,
+        as_user=as_user,
+        agent_row=agent_row,
+        thread_row=row,
+    )
+
+
 def _require_thread(
     server: Any,
     agent_id: str,
@@ -201,23 +240,101 @@ def _require_thread(
     as_user: int | None,
     *,
     write: bool = False,
+    action: ThreadAction | str | None = None,
 ) -> Any:
-    """Load a thread the caller may open.
+    """Load a thread and enforce the shared capability model.
 
-    ``write`` is the owner's management actions (rename, delete, fork, contribute).
-    A contributed thread stays readable and continuable by anyone who can open the expert.
+    ``write`` is kept for compatibility and maps to ``MANAGE`` (owner/admin
+    only). Read, post, manage, and share all funnel through ``ThreadAccess``.
     """
-    require_agent_row(agent_id, user=user, as_user=as_user, server=server)
+    agent_row = require_agent_row(agent_id, user=user, as_user=as_user, server=server)
     row = server.app_runtime.gateway.thread_registry.get_thread(thread_id)
     if row is None or row.agent_id != agent_id:
         raise OctopError(ErrorCode.AGENT_NOT_FOUND, f"thread {thread_id!r} not found")
-    effective_uid = as_user if as_user is not None else user.id
-    if write:
-        if row.user_id != effective_uid:
-            raise OctopError(ErrorCode.FORBIDDEN, "thread not owned by user")
-    elif not thread_visible_to(row, effective_uid):
-        raise OctopError(ErrorCode.FORBIDDEN, "thread not owned by user")
+    access = _thread_resolver(server).resolve(
+        agent_id=agent_id,
+        thread_id=thread_id,
+        user=user,
+        as_user=as_user,
+        agent_row=agent_row,
+        thread_row=row,
+    )
+    chosen = action if action is not None else (ThreadAction.MANAGE if write else ThreadAction.READ)
+    access.require(chosen)
     return row
+
+
+def _ledger_for(server: Any) -> Any:
+    services = getattr(server, "services", None)
+    repo = getattr(services, "turn_resource_repo", None)
+    if repo is None:
+        repos = getattr(services, "repos", None)
+        repo = getattr(repos, "turn_resource_repo", None)
+    if repo is None:
+        return None
+    from octop.infra.agents.turn_resources import TurnResourceLedger  # noqa: PLC0415
+
+    return TurnResourceLedger(repo)
+
+
+def _ledger_scopes(server: Any, thread_id: str) -> dict[str, str]:
+    ledger = _ledger_for(server)
+    if ledger is None:
+        return {}
+    try:
+        scopes = ledger.get_scopes(thread_id)
+    except Exception:
+        return {}
+    return scopes if isinstance(scopes, dict) else {}
+
+
+def _hitl_record_visible(server: Any, record: Any, viewer_id: int | None) -> bool:
+    """Personal/mixed pause cards are visible only to the acting user."""
+    if record is None:
+        return True
+    if viewer_id is not None and int(getattr(record, "user_id", 0) or 0) == int(viewer_id):
+        return True
+    turn_id = str(getattr(record, "turn_id", "") or "")
+    if not turn_id:
+        return False
+    ledger = _ledger_for(server)
+    if ledger is None:
+        return False
+    try:
+        scope = str(ledger.get_scopes(getattr(record, "thread_id", "")).get(turn_id, "") or "")
+    except Exception:
+        return False
+    return scope in {"none", "project_default"}
+
+
+def _view_filter(server: Any, access: Any, *, public: bool = False) -> ThreadViewFilter:
+    return ThreadViewFilter(ledger=_ledger_for(server), access=access, public=public)
+
+
+def registry_max_tokens(server: Any, agent_id: str, fallback: int) -> int:
+    try:
+        return int(
+            server.app_runtime.agent_registry.resolve_context_max_tokens(
+                agent_id, fallback=fallback
+            )
+        )
+    except Exception:
+        return int(fallback)
+
+
+def _redacted_title(server: Any, row: Any, *, access: Any) -> Any:
+    if not getattr(access, "redacted", False):
+        return row.title
+    scopes = _ledger_scopes(server, getattr(row, "thread_id", ""))
+    title_turn = getattr(row, "title_turn_id", None)
+    if isinstance(title_turn, str) and title_turn:
+        scope = scopes.get(title_turn, "legacy")
+        if scope in {"personal", "mixed", "legacy"}:
+            return "Conversation"
+        return row.title
+    # Fail closed (design 5.3.2): titles without a resolvable, non-personal
+    # turn marker may carry personal context — show a neutral placeholder.
+    return "Conversation"
 
 
 @router.get("/agents/{agent_id}/threads", summary="List threads")
@@ -233,11 +350,17 @@ async def list_threads(
     ``turn_active`` is true while a turn is still streaming; ``awaiting_user``
     is true when the thread is paused on a HITL approval or question.
     """
-    require_agent_row(agent_id, user=user, as_user=as_user, server=server)
+    agent_row = require_agent_row(agent_id, user=user, as_user=as_user, server=server)
     thread_registry = server.app_runtime.gateway.thread_registry
     effective_uid = as_user if as_user is not None else user.id
+    is_admin = bool(getattr(user, "is_admin", False))
+    agent_kind = str(getattr(agent_row, "kind", "expert") or "expert").strip().lower()
+    audience = ThreadAudience.PROJECT if agent_kind == "project" else ThreadAudience.SHARED_EXPERT
     rows = thread_registry.list_visible_threads(
-        agent_id=agent_id, user_id=effective_uid, limit=limit
+        agent_id=agent_id,
+        user_id=effective_uid,
+        limit=limit,
+        audience=audience,
     )
     bound = thread_registry.get_bound_thread_id(
         ThreadRegistry.dashboard_key(agent_id=agent_id, user_id=effective_uid)
@@ -265,38 +388,95 @@ async def list_threads(
         # 投影还没 ready 时消息可能仍在 checkpoint，不能断言为空
         return bool(message_repo.projection_status(row.thread_id) != "ready")
 
-    return [
-        {
-            "thread_id": r.thread_id,
-            "title": r.title,
-            "channel_type": r.channel_type,
-            "session_key": r.session_key,
-            "last_active": r.last_active,
-            "created_at": r.created_at,
-            "is_active": r.thread_id == bound,
-            "has_messages": _has_messages(r),
-            "pinned": r.pinned,
-            "unread_count": int(unread.get(r.thread_id, 0)),
-            "contributed": bool(r.contributed),
-            "owned": r.user_id == effective_uid,
-            "model_ref": r.model_ref,
-            "reasoning_mode": r.reasoning_mode,
-            "reasoning_effort": r.reasoning_effort,
-            "conversation_mode": r.conversation_mode or "craft",
-            "session_mode": _listed_session_mode(agent_config, r),
-            "pending_plan_path": r.pending_plan_path,
-            "hitl_policy": _hitl_policy_payload(r, default_yolo=default_yolo),
-            "turn_active": hub.is_turn_active(r.thread_id),
-            "awaiting_user": r.thread_id
-            in (shared_awaiting_ids if r.contributed else awaiting_ids),
-            **thread_artifacts_payload(
-                r.artifacts,
-                workspace_dir,
-                default_agent_id=agent_id,
-            ),
-        }
-        for r in rows
-    ]
+    def _row_audience(r: Any) -> ThreadAudience:
+        if agent_kind == "project":
+            return ThreadAudience.PROJECT
+        if bool(getattr(r, "contributed", False)):
+            return ThreadAudience.SHARED_EXPERT
+        return ThreadAudience.PERSONAL
+
+    def _row_access(r: Any) -> Any:
+        row_audience = _row_audience(r)
+        is_author = r.user_id == effective_uid
+        if is_admin:
+            can_read = can_post = can_manage = can_share = True
+        elif row_audience is ThreadAudience.PERSONAL:
+            can_read = can_post = can_manage = can_share = is_author
+        else:
+            can_read = bool(
+                is_author or agent_is_shared(agent_row) or row_audience is ThreadAudience.PROJECT
+            )
+            can_post = can_read
+            can_manage = is_author
+            can_share = is_author
+        return type(
+            "ListAccess",
+            (),
+            {
+                "thread_id": r.thread_id,
+                "audience": row_audience,
+                "is_author": is_author,
+                "is_admin": is_admin,
+                "can_read": can_read,
+                "can_post": can_post,
+                "can_manage": can_manage,
+                "can_share": can_share,
+                "redacted": (not is_author and not is_admin),
+                "viewer_relation": "author"
+                if is_author
+                else (
+                    "project_member" if row_audience is ThreadAudience.PROJECT else "shared_member"
+                ),
+            },
+        )()
+
+    def _visible_artifacts(r: Any, access: Any, items: Any) -> Any:
+        if not access.redacted:
+            return items
+        return _view_filter(server, access).filter_artifacts(items)
+
+    payload: list[dict[str, Any]] = []
+    for r in rows:
+        access = _row_access(r)
+        artifacts = _visible_artifacts(r, access, r.artifacts)
+        redacted = bool(getattr(access, "redacted", False))
+        payload.append(
+            {
+                "thread_id": r.thread_id,
+                "title": _redacted_title(server, r, access=access),
+                "channel_type": r.channel_type,
+                "session_key": r.session_key,
+                "last_active": r.last_active,
+                "created_at": r.created_at,
+                "is_active": r.thread_id == bound,
+                "has_messages": _has_messages(r),
+                "pinned": r.pinned,
+                "unread_count": int(unread.get(r.thread_id, 0)),
+                "contributed": bool(r.contributed) and agent_kind != "project",
+                "owned": r.user_id == effective_uid,
+                "audience": str(access.audience),
+                "can_manage": bool(access.can_manage),
+                "can_post": bool(access.can_post),
+                "can_share": bool(access.can_share),
+                "viewer_relation": access.viewer_relation,
+                "model_ref": None if redacted else r.model_ref,
+                "reasoning_mode": r.reasoning_mode,
+                "reasoning_effort": r.reasoning_effort,
+                "conversation_mode": r.conversation_mode or "craft",
+                "session_mode": _listed_session_mode(agent_config, r),
+                "pending_plan_path": None if redacted else r.pending_plan_path,
+                "hitl_policy": _hitl_policy_payload(r, default_yolo=default_yolo),
+                "turn_active": hub.is_turn_active(r.thread_id),
+                "awaiting_user": r.thread_id
+                in (shared_awaiting_ids if r.contributed else awaiting_ids),
+                **thread_artifacts_payload(
+                    artifacts,
+                    workspace_dir,
+                    default_agent_id=agent_id,
+                ),
+            }
+        )
+    return payload
 
 
 @router.get(
@@ -425,7 +605,17 @@ async def get_thread_context_usage(
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
     """Return persisted context-window usage for a thread (octop-harness snapshot)."""
-    _require_thread(server, agent_id, thread_id, user, as_user)
+    row = _require_thread(server, agent_id, thread_id, user, as_user)
+    access = _resolve_thread_access(server, agent_id, thread_id, user, as_user, row=row)
+    if getattr(access, "redacted", False):
+        scopes = _ledger_scopes(server, thread_id)
+        if not scopes or any(scope not in {"none", "project_default"} for scope in scopes.values()):
+            return {
+                "max_tokens": registry_max_tokens(server, agent_id, max_tokens),
+                "used_tokens": 0,
+                "decision_saved": 0,
+                "segments": [],
+            }
     registry = server.app_runtime.agent_registry
     effective_max = registry.resolve_context_max_tokens(agent_id, fallback=max_tokens)
     breakdown = await compute_context_breakdown(
@@ -468,6 +658,7 @@ async def get_thread_history(
     WebSocket instead of inferring liveness from the message list.
     """
     row = _require_thread(server, agent_id, thread_id, user, as_user)
+    access = _resolve_thread_access(server, agent_id, thread_id, user, as_user, row=row)
     page_limit = _clamp_history_limit(limit)
     page_offset = max(0, offset)
     projection_repo = server.services.thread_message_repo
@@ -508,6 +699,13 @@ async def get_thread_history(
             offset=page_offset,
             user=user,
         )
+    raw_messages = messages
+    view_filter = _view_filter(server, access)
+    messages = redact_secrets(view_filter.filter_messages(messages))
+    artifacts = view_filter.filter_artifacts(
+        getattr(row, "artifacts", ()) or (),
+        messages=raw_messages,
+    )
     effective_uid = as_user if as_user is not None else user.id
     _attach_message_authors(server, messages, owner_user_id=row.user_id)
     hitl_pending = pending_hitl_payload(
@@ -515,6 +713,7 @@ async def get_thread_history(
         thread_id=thread_id,
         agent_id=agent_id,
         user_id=None if row.contributed else effective_uid,
+        visible=lambda record: _hitl_record_visible(server, record, effective_uid),
     )
     workspace_dir = _agent_facing_workspace_dir(server, agent_id)
     return {
@@ -530,13 +729,13 @@ async def get_thread_history(
         "turn_active": server.app_runtime.gateway.ws_hub.is_turn_active(thread_id),
         "hitl_pending": hitl_pending,
         **thread_artifacts_payload(
-            row.artifacts,
+            artifacts,
             workspace_dir,
             default_agent_id=agent_id,
         ),
         "conversation_mode": row.conversation_mode or "craft",
         "session_mode": _session_mode_payload(server, agent_id, row),
-        "pending_plan_path": row.pending_plan_path,
+        "pending_plan_path": None if getattr(access, "redacted", False) else row.pending_plan_path,
         "hitl_policy": _hitl_policy_payload(
             row, default_yolo=_managed_yolo_default(server, agent_id)
         ),
@@ -565,7 +764,18 @@ async def thread_execution(
     snapshot = getattr(getattr(gateway, "session_executions", None), "snapshot", None)
     if not callable(snapshot):
         return {"phase": "idle", "blocks_input": False, "partial_text": "", "action_requests": []}
-    return dict(snapshot(thread_id))
+    result = dict(snapshot(thread_id))
+    # Personal-layer live turns stay hidden from non-acting viewers: project
+    # members may know a turn is running, but not its partial text/approvals.
+    processor = getattr(gateway, "processor", None)
+    frame_meta = getattr(processor, "active_turn_frame_meta", None)
+    if callable(frame_meta):
+        scope, actor_id = frame_meta(thread_id)
+        viewer_id = int(as_user) if as_user else int(getattr(user, "id", 0) or 0)
+        if scope in {"personal", "mixed"} and actor_id > 0 and viewer_id != actor_id:
+            result["partial_text"] = ""
+            result["action_requests"] = []
+    return result
 
 
 @router.post(
@@ -604,7 +814,7 @@ async def cancel_thread_turn(
     second surface, that frame is a no-op and the UI looks frozen — so Stop is
     also routed over HTTP, which always reaches the server.
     """
-    _require_thread(server, agent_id, thread_id, user, as_user)
+    _require_thread(server, agent_id, thread_id, user, as_user, write=True)
     gateway = server.app_runtime.gateway
     steer = getattr(gateway, "steer", None)
     if steer is not None:
@@ -691,7 +901,7 @@ async def patch_thread(
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
     """Update sidebar metadata or sticky composer settings for a thread."""
-    row = _require_thread(server, agent_id, thread_id, user, as_user)
+    row = _require_thread(server, agent_id, thread_id, user, as_user, write=True)
     effective_uid = as_user if as_user is not None else user.id
     default_yolo = _managed_yolo_default(server, agent_id)
     composer_fields = {
@@ -735,6 +945,7 @@ async def patch_thread(
                     "only a shared expert can accept a contributed conversation",
                 )
         registry.set_contributed(thread_id, bool(body.contributed))
+        emit_thread_invalidation(thread_id, agent_id=agent_id)
     if body.title is not None:
         registry.update_title(thread_id, body.title)
     if body.pinned is not None:
@@ -839,6 +1050,29 @@ async def delete_thread(
     else:
         await registry.delete_thread_checkpoint(agent_id, thread_id)
     server.app_runtime.gateway.thread_registry.delete_thread(thread_id)
+    services = getattr(server, "services", None)
+    repos = getattr(services, "repos", None) if services is not None else None
+    object_repo = getattr(repos, "workspace_object_repo", None) if repos is not None else None
+    object_delete = getattr(object_repo, "delete_for_thread", None)
+    if callable(object_delete):
+        try:
+            object_delete(thread_id)
+        except Exception:
+            logger.exception("workspace object cascade delete failed thread=%s", thread_id)
+    turn_repo = getattr(repos, "turn_resource_repo", None) if repos is not None else None
+    turn_delete = getattr(turn_repo, "delete_for_thread", None)
+    if callable(turn_delete):
+        try:
+            turn_delete(thread_id)
+        except Exception:
+            logger.exception("turn resource cascade delete failed thread=%s", thread_id)
+    hub = server.app_runtime.gateway.ws_hub
+    if callable(getattr(hub, "revoke_thread", None)):
+        try:
+            hub.revoke_thread(thread_id)
+        except Exception:
+            logger.debug("ws revoke after delete failed thread=%s", thread_id, exc_info=True)
+    emit_thread_invalidation(thread_id, agent_id=agent_id)
     runtime = getattr(server, "app_runtime", None)
     trajectory = getattr(runtime, "trajectory_service", None) if runtime is not None else None
     if isinstance(trajectory, TrajectoryService):

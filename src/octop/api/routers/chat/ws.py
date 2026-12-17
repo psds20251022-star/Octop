@@ -22,6 +22,7 @@ from octop.api.routers.chat.turn import (
     prepare_dashboard_turn,
     turn_has_content,
 )
+from octop.infra.access.thread_access import ThreadAccessResolver, ThreadAction
 from octop.infra.agents.teams.team_manager import subscribe_with_member_catchup
 from octop.infra.bridge.ids import parse_bridge_agent_id
 from octop.infra.errors import ErrorCode, OctopError
@@ -37,6 +38,34 @@ router = APIRouter()
 
 def _ws_thread_visible(row: Any, agent_id: str, user_id: int) -> bool:
     return row is not None and row.agent_id == agent_id and thread_visible_to(row, user_id)
+
+
+def _ws_thread_access(
+    server: Any,
+    agent_id: str,
+    thread_id: str,
+    user: Any,
+    action: ThreadAction = ThreadAction.READ,
+) -> bool:
+    """Resolve current permission from fresh rows; deny on any failure."""
+    try:
+        thread = server.app_runtime.gateway.thread_registry.get_thread(thread_id)
+        if thread is None or thread.agent_id != agent_id:
+            return False
+        agent_row = server.app_runtime.agent_registry.get_row(agent_id)
+        if agent_row is None:
+            return False
+        access = ThreadAccessResolver.from_server(server).resolve(
+            agent_id=agent_id,
+            thread_id=thread_id,
+            user=user,
+            agent_row=agent_row,
+            thread_row=thread,
+        )
+        access.require(action)
+        return True
+    except Exception:
+        return False
 
 
 def _prepare_error_frame(exc: OctopError) -> dict[str, Any]:
@@ -102,7 +131,7 @@ async def dashboard_chat_ws(
             return
         await websocket.send_text(payload)
 
-    hub.register(connection_id, send_frame)
+    hub.register(connection_id, send_frame, user_id=user.id, agent_id=agent_id)
 
     try:
         while websocket.application_state == WebSocketState.CONNECTED:
@@ -125,8 +154,7 @@ async def dashboard_chat_ws(
                 if not thread_id:
                     await send_frame({"type": "error", "message": "subscribe requires thread_id"})
                     continue
-                row = gateway.thread_registry.get_thread(thread_id)
-                if not _ws_thread_visible(row, agent_id, user.id):
+                if not _ws_thread_access(server, agent_id, thread_id, user):
                     await send_frame(
                         {"type": "error", "message": f"thread {thread_id!r} not found"},
                     )
@@ -170,8 +198,7 @@ async def dashboard_chat_ws(
                 if not thread_id:
                     await send_frame({"type": "error", "message": "cancel requires thread_id"})
                     continue
-                row = gateway.thread_registry.get_thread(thread_id)
-                if not _ws_thread_visible(row, agent_id, user.id):
+                if not _ws_thread_access(server, agent_id, thread_id, user, ThreadAction.MANAGE):
                     await send_frame(
                         {"type": "error", "message": f"thread {thread_id!r} not found"},
                     )
@@ -203,6 +230,8 @@ async def dashboard_chat_ws(
                     send_frame=send_frame,
                     agent_id=agent_id,
                     user_id=user.id,
+                    server=server,
+                    user=user,
                 )
                 continue
 
@@ -785,6 +814,8 @@ async def _handle_steer_remove(
     send_frame: Any,
     agent_id: str,
     user_id: int,
+    server: Any = None,
+    user: Any = None,
 ) -> None:
     thread_id = str(payload.get("thread_id") or "").strip()
     turn_id = str(payload.get("turn_id") or "").strip()
@@ -801,8 +832,20 @@ async def _handle_steer_remove(
             }
         )
         return
-    row = gateway.thread_registry.get_thread(thread_id)
-    if not _ws_thread_visible(row, agent_id, user_id):
+    allowed = False
+    if server is not None:
+        actor = user
+        if actor is None:
+            manager = getattr(server, "user_manager", None)
+            getter = getattr(manager, "get_by_id", None)
+            if callable(getter):
+                actor = getter(user_id)
+        if actor is not None:
+            allowed = _ws_thread_access(server, agent_id, thread_id, actor)
+    else:
+        row = gateway.thread_registry.get_thread(thread_id)
+        allowed = _ws_thread_visible(row, agent_id, user_id)
+    if not allowed:
         await send_frame(
             {
                 "type": "steer.ack",

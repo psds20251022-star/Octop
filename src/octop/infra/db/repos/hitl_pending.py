@@ -11,7 +11,7 @@ from octop.infra.db.pool import DatabasePool
 _COLUMNS = (
     "pending_id, thread_id, agent_id, user_id, session_key, channel_type, "
     "action_requests, review_configs, status, ask_question_index, ask_answers, "
-    "resume_agent_id, resume_thread_id, created_at"
+    "resume_agent_id, resume_thread_id, turn_id, created_at"
 )
 
 
@@ -40,6 +40,7 @@ class HitlPendingRow:
     ask_answers: list[str]
     resume_agent_id: str | None
     resume_thread_id: str | None
+    turn_id: str
     created_at: float
 
     @classmethod
@@ -61,6 +62,7 @@ class HitlPendingRow:
             ask_answers=[str(item) for item in answers] if isinstance(answers, list) else [],
             resume_agent_id=row["resume_agent_id"] or None,
             resume_thread_id=row["resume_thread_id"] or None,
+            turn_id=str(row["turn_id"] or ""),
             created_at=float(row["created_at"]),
         )
 
@@ -92,11 +94,12 @@ class HitlPendingRepo:
             json.dumps(row.ask_answers, ensure_ascii=False),
             row.resume_agent_id,
             row.resume_thread_id,
+            row.turn_id,
             row.created_at,
         )
         sql = (
             f"INSERT INTO hitl_pending({_COLUMNS}) VALUES "
-            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(pending_id) DO UPDATE SET "
             "thread_id = excluded.thread_id, agent_id = excluded.agent_id, "
             "user_id = excluded.user_id, session_key = excluded.session_key, "
@@ -104,7 +107,8 @@ class HitlPendingRepo:
             "review_configs = excluded.review_configs, status = excluded.status, "
             "ask_question_index = excluded.ask_question_index, ask_answers = excluded.ask_answers, "
             "resume_agent_id = excluded.resume_agent_id, "
-            "resume_thread_id = excluded.resume_thread_id, created_at = excluded.created_at"
+            "resume_thread_id = excluded.resume_thread_id, turn_id = excluded.turn_id, "
+            "created_at = excluded.created_at"
         )
         with self._db.transaction() as conn:
             conn.execute(sql, params)

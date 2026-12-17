@@ -57,13 +57,15 @@ async def save_attachment(
     media_type: str,
     data: bytes,
     max_bytes: int | None = None,
+    base_dir: str | None = None,
 ) -> StoredAttachment:
-    del owner_id  # access control is JWT + agent scope at download time
-    inbound = await write_inbound(
-        workspace,
-        data,
-        filename=filename,
-        media_type=media_type,
-        max_bytes=max_bytes,
-    )
+    del owner_id  # ownership is recorded in workspace_objects at upload time
+    kwargs: dict[str, object] = {
+        "filename": filename,
+        "media_type": media_type,
+        "max_bytes": max_bytes,
+    }
+    if base_dir:
+        kwargs["base_dir"] = base_dir
+    inbound = await write_inbound(workspace, data, **kwargs)  # type: ignore[arg-type]
     return _stored_from_inbound(inbound)

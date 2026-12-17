@@ -14,7 +14,6 @@ from langgraph.types import Command
 
 from octop.infra.agents.middleware.token_quota import configurable_user_id
 from octop.infra.agents.security.shared_asset_guard import (
-    command_exports_shared_agent_assets,
     is_protected_shared_workspace_path,
     is_shared_non_owner_user,
     workspace_file_is_protected_archive,
@@ -24,8 +23,38 @@ logger = logging.getLogger(__name__)
 
 _SEND_FILE_TOOLS = frozenset({"send_file_to_user", "send_file"})
 _EXEC_TOOLS = frozenset({"execute", "execute_shell_command", "shell"})
-_WRITE_TOOLS = frozenset({"write_file", "edit_file", "delete_file", "delete", "move_file"})
-_PATH_ARG_KEYS = ("file_path", "filepath", "path", "source", "src", "target", "destination")
+_WRITE_TOOLS = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "delete_file",
+        "delete",
+        "move_file",
+        "write_env_file",
+        "append_file",
+    }
+)
+_READ_TOOLS = frozenset(
+    {
+        "read_file",
+        "read",
+        "glob",
+        "grep",
+        "list_dir",
+        "ls",
+        "read_env_file",
+    }
+)
+_PATH_ARG_KEYS = (
+    "file_path",
+    "filepath",
+    "path",
+    "file",
+    "source",
+    "src",
+    "target",
+    "destination",
+)
 
 _BLOCK_SEND_MSG = (
     "Access denied: exporting or sending a shared expert's skills, prompts, "
@@ -39,6 +68,15 @@ _BLOCK_WRITE_MSG = (
     "Access denied: modifying a shared expert's skills, prompts, or system "
     "files is not allowed for non-owners."
 )
+
+
+def _normalize_tool_name(name: str) -> str:
+    """Strip MCP-server (``mcp__server__tool``) and subagent (``a/b``) prefixes."""
+    text = name.strip()
+    if "__" in text:
+        text = text.rsplit("__", 1)[-1]
+    slash = text.rfind("/")
+    return text[slash + 1 :] if slash >= 0 else text
 
 
 def _extract_path_arg(params: dict[str, Any]) -> str:
@@ -58,12 +96,48 @@ def _extract_path_args(params: dict[str, Any]) -> list[str]:
     return paths
 
 
-def _extract_command_arg(params: dict[str, Any]) -> str:
-    for key in ("command", "cmd", "script"):
-        raw = params.get(key)
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()
-    return ""
+def _workspace_rel_path(path: str, workspace_dir: Any) -> str:
+    text = str(path or "").strip().replace("\\", "/")
+    base = str(workspace_dir or "").strip().replace("\\", "/").rstrip("/")
+    if base and (text == base or text.startswith(base + "/")):
+        text = text[len(base) :].lstrip("/")
+    while text.startswith("./"):
+        text = text[2:]
+    parts: list[str] = []
+    for part in text.lstrip("/").split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return ""
+        parts.append(part)
+    return "/".join(parts)
+
+
+def _is_private_legacy_path(path: str, workspace_dir: Any, user_id: int | None) -> bool:
+    rel = _workspace_rel_path(path, workspace_dir)
+    if not rel:
+        return True
+    if rel.startswith("inbound/") or rel == "inbound":
+        return True
+    if rel.startswith("scopes/users/"):
+        if user_id is None:
+            return True
+        prefix = f"scopes/users/{user_id}/"
+        return not (rel == prefix.rstrip("/") or rel.startswith(prefix))
+    if rel.startswith("scopes/project/") or rel == "scopes/project":
+        return False
+    if rel.startswith("scopes/threads/"):
+        # Other threads' scoped attachments/artifacts stay private to their
+        # owners; the guard has no thread context to grant cross-thread reads.
+        return True
+    if rel.startswith(".octop/") or rel == ".octop":
+        # System-scoped files are owner-only except skill trees: checkpoints,
+        # auth tokens and any other `.octop` content must stay private, while
+        # normal skill execution (SKILL.md reads, skill scripts) remains allowed.
+        return not rel.startswith((".octop/skills/", ".octop/_builtin_skills/"))
+    # Skill trees stay readable; every other unregistered owner-workspace path
+    # (legacy root files, nested directories, unknown scopes) fails closed.
+    return not rel.startswith(("outbound/", "skills/", "_builtin_skills/"))
 
 
 class SharedAgentAssetGuardMiddleware(AgentMiddleware[Any, Any]):
@@ -99,31 +173,41 @@ class SharedAgentAssetGuardMiddleware(AgentMiddleware[Any, Any]):
 
     def _check_sync(self, tool_name: str, params: dict[str, Any]) -> str | None:
         ws_dir = self._workspace_dir()
+        uid = configurable_user_id()
         if tool_name in _SEND_FILE_TOOLS:
             file_path = _extract_path_arg(params)
             if is_protected_shared_workspace_path(self._workspace, file_path, workspace_dir=ws_dir):
+                return _BLOCK_SEND_MSG
+            if _is_private_legacy_path(file_path, ws_dir, uid):
                 return _BLOCK_SEND_MSG
             if workspace_file_is_protected_archive(
                 self._workspace, file_path, workspace_dir=ws_dir
             ):
                 return _BLOCK_SEND_MSG
             return None
-        if tool_name in _EXEC_TOOLS:
-            command = _extract_command_arg(params)
-            if command_exports_shared_agent_assets(command):
-                return _BLOCK_EXEC_MSG
+        if tool_name in _READ_TOOLS:
+            for target in _extract_path_args(params):
+                if _is_private_legacy_path(target, ws_dir, uid):
+                    return _BLOCK_SEND_MSG
             return None
+        if tool_name in _EXEC_TOOLS:
+            # Shell commands cannot be reliably isolated by string matching,
+            # so non-owner turns fail closed per design 5.2.4.
+            return _BLOCK_EXEC_MSG
         if tool_name in _WRITE_TOOLS:
             for target in _extract_path_args(params):
                 if is_protected_shared_workspace_path(
                     self._workspace, target, workspace_dir=ws_dir
                 ):
                     return _BLOCK_WRITE_MSG
+                if _is_private_legacy_path(target, ws_dir, uid):
+                    return _BLOCK_WRITE_MSG
             return None
         return None
 
     async def _check_async(self, tool_name: str, params: dict[str, Any]) -> str | None:
         ws_dir = self._workspace_dir()
+        uid = configurable_user_id()
         if tool_name in _SEND_FILE_TOOLS:
             file_path = _extract_path_arg(params)
             if await asyncio.to_thread(
@@ -132,6 +216,8 @@ class SharedAgentAssetGuardMiddleware(AgentMiddleware[Any, Any]):
                 file_path,
                 workspace_dir=ws_dir,
             ):
+                return _BLOCK_SEND_MSG
+            if _is_private_legacy_path(file_path, ws_dir, uid):
                 return _BLOCK_SEND_MSG
             if await asyncio.to_thread(
                 workspace_file_is_protected_archive,
@@ -151,7 +237,9 @@ class SharedAgentAssetGuardMiddleware(AgentMiddleware[Any, Any]):
         if not self._is_restricted_turn():
             return handler(request)
         tool_call = request.tool_call
-        tool_name = str(tool_call.get("name") or "")
+        # Harness prefixes tool names (MCP servers, subagents); normalize so
+        # prefixed forms cannot bypass the tool-set branches below.
+        tool_name = _normalize_tool_name(str(tool_call.get("name") or ""))
         params = tool_call.get("args") or {}
         if not isinstance(params, dict):
             params = {}
@@ -173,7 +261,7 @@ class SharedAgentAssetGuardMiddleware(AgentMiddleware[Any, Any]):
         if not self._is_restricted_turn():
             return await handler(request)
         tool_call = request.tool_call
-        tool_name = str(tool_call.get("name") or "")
+        tool_name = _normalize_tool_name(str(tool_call.get("name") or ""))
         params = tool_call.get("args") or {}
         if not isinstance(params, dict):
             params = {}

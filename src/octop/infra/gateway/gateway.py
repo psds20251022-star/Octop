@@ -156,6 +156,7 @@ class Gateway:
         )
         if self._processor is not None:
             self._processor.replace_thread_message_repo(repos.thread_message_repo)
+            self._processor.replace_turn_resource_repo(repos.turn_resource_repo)
             self._processor.replace_care_push_repo(repos.care_push_repo)
             self._processor.hitl_coordinator.session_policies.replace_repo(repos.thread_repo)
 
@@ -299,6 +300,7 @@ class Gateway:
             dispatcher=self._dispatcher,
             usage_repo=self._repos.usage_repo,
             thread_message_repo=self._repos.thread_message_repo,
+            turn_resource_repo=self._repos.turn_resource_repo,
             care_push_repo=self._repos.care_push_repo,
             gateway=self,
             hitl=HitlChannelCoordinator(store=HitlPendingStore(repo=self._repos.hitl_pending_repo)),

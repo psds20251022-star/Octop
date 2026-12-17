@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS hitl_pending (
   ask_answers         TEXT NOT NULL DEFAULT '[]',
   resume_agent_id     TEXT,
   resume_thread_id    TEXT,
+  turn_id             TEXT NOT NULL DEFAULT '',
   created_at          DOUBLE PRECISION NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_hitl_pending_session ON hitl_pending(session_key, status);

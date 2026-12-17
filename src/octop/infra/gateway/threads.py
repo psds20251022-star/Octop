@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, cast
 
 from octop.infra.db.repos.sessions import SessionRepo, SessionRow
 from octop.infra.db.repos.threads import ThreadRepo, ThreadRow
@@ -399,11 +399,19 @@ class ThreadRegistry:
             )
             return tid
 
-    def set_title_if_null(self, thread_id: str, title: str) -> None:
-        self._threads.set_title_if_null(thread_id, title)
+    def set_title_if_null(
+        self, thread_id: str, title: str, *, title_turn_id: str | None = None
+    ) -> None:
+        try:
+            self._threads.set_title_if_null(thread_id, title, title_turn_id=title_turn_id)
+        except TypeError:
+            self._threads.set_title_if_null(thread_id, title)
 
-    def update_title(self, thread_id: str, title: str) -> None:
-        self._threads.update_title(thread_id, title)
+    def update_title(self, thread_id: str, title: str, *, title_turn_id: str | None = None) -> None:
+        try:
+            self._threads.update_title(thread_id, title, title_turn_id=title_turn_id)
+        except TypeError:
+            self._threads.update_title(thread_id, title)
 
     def set_pinned(self, thread_id: str, pinned: bool) -> None:
         self._threads.set_pinned(thread_id, pinned)
@@ -448,9 +456,26 @@ class ThreadRegistry:
         return self._threads.list_by_agent_user(agent_id=agent_id, user_id=user_id, limit=limit)
 
     def list_visible_threads(
-        self, *, agent_id: str, user_id: int, limit: int = 50
+        self,
+        *,
+        agent_id: str,
+        user_id: int,
+        limit: int = 50,
+        audience: object | None = None,
     ) -> list[ThreadRow]:
-        """Threads this user owns, plus ones contributed on the same expert."""
+        """Threads visible to this viewer, filtered by audience when available."""
+        if audience is not None:
+            viewer = getattr(self._threads, "list_for_viewer", None)
+            if callable(viewer):
+                return cast(
+                    "list[ThreadRow]",
+                    viewer(
+                        agent_id=agent_id,
+                        user_id=user_id,
+                        audience=audience,
+                        limit=limit,
+                    ),
+                )
         return self._threads.list_visible(agent_id=agent_id, user_id=user_id, limit=limit)
 
     def set_contributed(self, thread_id: str, contributed: bool) -> None:

@@ -15,8 +15,10 @@ from octop.infra.db.repos._base import now_ts
 from octop.infra.db.repos.thread_messages import ThreadMessageInput
 from octop.infra.gateway.process.message_keys import (
     CHECKPOINT_TS_KEY,
+    RESOURCE_SCOPE_KEY,
     STREAM_ERROR_CODE_KEY,
     STREAM_ERROR_FLAG,
+    TURN_ID_KEY,
     parse_checkpoint_ts_ms,
 )
 
@@ -149,11 +151,17 @@ def message_input(message: Any) -> ThreadMessageInput | None:
         # Repair after assembly so paired halves from different deltas survive
         # as one character and the projected JSON can be stored as UTF-8.
         message_json = _repair_surrogates(json.dumps(wire, ensure_ascii=False, default=str))
+        extra = getattr(converted, "additional_kwargs", None)
+        extra = extra if isinstance(extra, dict) else {}
+        turn_id = str(extra.get(TURN_ID_KEY) or "").strip()
+        scope = str(extra.get(RESOURCE_SCOPE_KEY) or "").strip() or "legacy"
         return ThreadMessageInput(
             message_id=str(getattr(converted, "id", "") or "") or None,
             role=role,
             message_json=message_json,
             created_at=(ts_ms // 1000) if ts_ms is not None else now_ts(),
+            turn_id=turn_id,
+            resource_scope=scope,
         )
     except Exception:
         return None

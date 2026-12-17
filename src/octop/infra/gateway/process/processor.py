@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from octop_gateway.models import (
+    FileContent,
+    ImageContent,
     InboundMessage,
     MessageEvent,
     MessageEventType,
@@ -25,6 +28,10 @@ from octop_harness.teams.processor import ReplyEvent
 from octop_harness.teams.util import PeerCall, PeerSession
 
 from octop.i18n.domains.stream import format_stream_error
+from octop.infra.agents.middleware.thread_artifacts import (
+    reset_current_turn_id,
+    set_current_turn_id,
+)
 from octop.infra.agents.providers.reasoning import reasoning_request_parameters
 from octop.infra.agents.settings.profile import parse_config_json
 from octop.infra.agents.teams import is_team_agent
@@ -66,6 +73,7 @@ from octop.infra.gateway.process.harness_request import (
     build_harness_request,
 )
 from octop.infra.gateway.process.message_keys import (
+    COMPOSER_CTX_KEY,
     INBOUND_ATTACHMENTS_KEY,
     chat_type_from_message,
     conversation_api_user_id,
@@ -307,6 +315,7 @@ class GlobalProcessor:
         dispatcher: SlashDispatcher,
         usage_repo: Any | None = None,
         thread_message_repo: Any | None = None,
+        turn_resource_repo: Any | None = None,
         care_push_repo: Any | None = None,
         gateway: Any | None = None,
         hitl: HitlChannelCoordinator | None = None,
@@ -330,6 +339,8 @@ class GlobalProcessor:
         self._dispatcher = dispatcher
         self._usage_repo = usage_repo
         self._thread_message_repo = thread_message_repo
+        self._turn_resource_repo = turn_resource_repo
+        self._active_turn_meta: dict[str, tuple[str, str, int]] = {}
         self._care_push_repo = care_push_repo
         self._gateway = gateway
         self._hitl = hitl or HitlChannelCoordinator()
@@ -360,6 +371,9 @@ class GlobalProcessor:
         """Rebind projection writes after a control-plane restore."""
         self._thread_message_repo = repo
         self.teams.replace_thread_message_repo(repo)
+
+    def replace_turn_resource_repo(self, repo: Any) -> None:
+        self._turn_resource_repo = repo
 
     def replace_care_push_repo(self, repo: Any) -> None:
         """Rebind proactive care reply tracking after a control-plane restore."""
@@ -513,6 +527,200 @@ class GlobalProcessor:
             enabled=enabled,
         )
 
+    @staticmethod
+    def _parse_id_list(raw: Any) -> list[str]:
+        if isinstance(raw, list):
+            return [str(item).strip() for item in raw if str(item).strip()]
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, ValueError):
+                return []
+            if isinstance(parsed, list):
+                return [str(item).strip() for item in parsed if str(item).strip()]
+        return []
+
+    def _turn_resource_selection(
+        self,
+        request: dict[str, Any] | None,
+        meta: dict[str, Any] | None,
+    ) -> tuple[list[str], list[str]]:
+        kb_ids: list[str] = []
+        connectors: list[str] = []
+        if isinstance(request, dict):
+            configurable = request.get("configurable")
+            if isinstance(configurable, dict):
+                kb_ids = self._parse_id_list(configurable.get("knowledge_base_ids"))
+            mcp_raw = request.get("mcp_servers")
+            if isinstance(mcp_raw, list):
+                connectors = [str(item).strip() for item in mcp_raw if str(item).strip()]
+            for message in request.get("messages") or []:
+                kwargs = getattr(message, "additional_kwargs", None)
+                if not isinstance(kwargs, dict):
+                    continue
+                ctx = kwargs.get(COMPOSER_CTX_KEY)
+                if not isinstance(ctx, dict):
+                    continue
+                if not kb_ids:
+                    kb_ids = self._parse_id_list(ctx.get("knowledgeBaseIds"))
+                if not connectors:
+                    connectors = self._parse_id_list(ctx.get("connectors"))
+        if isinstance(meta, dict):
+            if not kb_ids:
+                kb_ids = self._parse_id_list(meta.get("knowledge_base_ids"))
+            if not connectors:
+                connectors = self._parse_id_list(meta.get("mcp_servers"))
+            ctx = meta.get(COMPOSER_CTX_KEY)
+            if isinstance(ctx, dict):
+                if not kb_ids:
+                    kb_ids = self._parse_id_list(ctx.get("knowledgeBaseIds"))
+                if not connectors:
+                    connectors = self._parse_id_list(ctx.get("connectors"))
+        return kb_ids, connectors
+
+    def _turn_has_inbound_attachments(
+        self,
+        meta: dict[str, Any] | None,
+        user_content: Any = None,
+    ) -> bool:
+        if isinstance(meta, dict):
+            raw = meta.get(INBOUND_ATTACHMENTS_KEY)
+            if isinstance(raw, list) and raw:
+                return True
+        if isinstance(user_content, (list, tuple)):
+            for part in user_content:
+                if isinstance(part, (ImageContent, FileContent)):
+                    return True
+                if isinstance(part, dict) and str(part.get("type") or "") in {
+                    "image",
+                    "image_url",
+                    "file",
+                    "media",
+                }:
+                    return True
+        return False
+
+    def _classify_turn_scope(
+        self,
+        *,
+        agent_row: Any,
+        request: dict[str, Any] | None,
+        meta: dict[str, Any] | None,
+        user_content: Any = None,
+    ) -> tuple[str, list[Any]]:
+        from octop.infra.agents.turn_resources import ResourceSource  # noqa: PLC0415
+
+        has_attachments = self._turn_has_inbound_attachments(meta, user_content)
+        kb_ids, connectors = self._turn_resource_selection(request, meta)
+        if not kb_ids and not connectors and not has_attachments:
+            return "none", []
+        kind = str(getattr(agent_row, "kind", "expert") or "expert").strip().lower()
+        sources: list[Any] = []
+        if kind != "project":
+            for kb_id in kb_ids:
+                sources.append(ResourceSource("knowledge_base", kb_id, "personal"))
+            for name in connectors:
+                sources.append(ResourceSource("connector", name, "personal"))
+            if has_attachments:
+                sources.append(ResourceSource("attachment", "inbound", "personal"))
+            return "personal", sources
+        default_kbs = set(self._parse_id_list(getattr(agent_row, "knowledge_base_ids", None)))
+        default_connectors = set(self._parse_id_list(getattr(agent_row, "mcp_servers", None)))
+        personal = has_attachments
+        if has_attachments:
+            sources.append(ResourceSource("attachment", "inbound", "personal"))
+        project = False
+        for kb_id in kb_ids:
+            if kb_id in default_kbs:
+                project = True
+                sources.append(ResourceSource("knowledge_base", kb_id, "project_default"))
+            else:
+                personal = True
+                sources.append(ResourceSource("knowledge_base", kb_id, "personal"))
+        for name in connectors:
+            if name in default_connectors:
+                project = True
+                sources.append(ResourceSource("connector", name, "project_default"))
+            else:
+                personal = True
+                sources.append(ResourceSource("connector", name, "personal"))
+        if personal and project:
+            return "mixed", sources
+        if personal:
+            return "personal", sources
+        return "project_default", sources
+
+    def _record_turn_resources(
+        self,
+        *,
+        thread_id: str,
+        turn_id: str,
+        actor_user_id: int,
+        scope: str,
+        sources: list[Any],
+    ) -> None:
+        if not turn_id:
+            return
+        repo = self._turn_resource_repo
+        if repo is None:
+            repo = getattr(
+                getattr(self._thread_message_repo, "_db", None), "turn_resource_repo", None
+            )
+        if repo is None:
+            return
+        try:
+            from octop.infra.agents.turn_resources import (  # noqa: PLC0415
+                TurnLayer,
+                TurnResourceLedger,
+                TurnResourcePlan,
+            )
+
+            layer = cast(TurnLayer, scope)
+            # The classifier is authoritative when a turn selected only one layer.
+            plan = TurnResourcePlan(
+                layer=layer,
+                sources=TurnResourcePlan.from_sources(sources).sources if sources else (),
+            )
+            TurnResourceLedger(repo).record_start(
+                thread_id=thread_id,
+                turn_id=turn_id,
+                actor_user_id=actor_user_id,
+                plan=plan,
+            )
+        except Exception:
+            logger.debug("failed to record turn resources thread=%s", thread_id, exc_info=True)
+
+    def active_turn_frame_meta(self, thread_id: str) -> tuple[str, int]:
+        """``(resource_scope, actor_user_id)`` for the turn streaming in a thread.
+
+        Live WS frames stamp both fields so the hub can withhold personal-layer
+        turn content from subscribers who are not the acting user (design 5.6.2).
+        """
+        meta = self._active_turn_meta.get(thread_id)
+        if not meta:
+            return ("none", 0)
+        _turn_id, scope, actor_id = meta
+        try:
+            actor = int(actor_id or 0)
+        except (TypeError, ValueError):
+            actor = 0
+        return (str(scope or "none"), actor)
+
+    def classify_turn_frame_scope(self, agent_id: str, meta: Any) -> str:
+        """Static resource scope for a turn about to start (pre-stream frames)."""
+        try:
+            agent_row = self._agent_repo.get(agent_id) if agent_id else None
+        except Exception:
+            agent_row = None
+        if agent_row is None:
+            return "none"
+        scope, _sources = self._classify_turn_scope(
+            agent_row=agent_row,
+            request=None,
+            meta=meta if isinstance(meta, dict) else None,
+        )
+        return scope
+
     @asynccontextmanager
     async def trajectory_turn(
         self,
@@ -534,6 +742,22 @@ class GlobalProcessor:
             thread_id=thread_id,
             enabled=enabled,
         )
+        if thread_id:
+            try:
+                actor_raw = str((request or {}).get("user") or "")
+                if not actor_raw and isinstance(request, dict):
+                    actor_raw = str((request.get("configurable") or {}).get("user_id") or "")
+                actor_id = int(actor_raw) if actor_raw.isdigit() else 0
+            except Exception:
+                actor_id = 0
+            scope, sources = self._classify_turn_scope(
+                agent_row=agent_row,
+                request=request,
+                meta=meta,
+                user_content=user_content,
+            )
+            self._active_turn_meta.setdefault(thread_id, ("", scope, actor_id))
+        artifact_token = None
         if enabled and thread_id and user_content is not None and request is not None:
             await self._aobserve_trajectory(
                 agent_id=agent_id,
@@ -541,6 +765,25 @@ class GlobalProcessor:
                 chunk={"type": "user", "content": user_content, "source": source or ""},
                 enabled=True,
             )
+            active_turn_id = None
+            service = self._trajectory_service
+            current_turn = getattr(service, "current_turn_id", None)
+            if callable(current_turn):
+                try:
+                    active_turn_id = current_turn(thread_id)
+                except Exception:
+                    active_turn_id = None
+            if active_turn_id:
+                actor_id = self._active_turn_meta.get(thread_id, ("", "none", 0))[2]
+                self._active_turn_meta[thread_id] = (active_turn_id, scope, actor_id)
+                self._record_turn_resources(
+                    thread_id=thread_id,
+                    turn_id=active_turn_id,
+                    actor_user_id=actor_id,
+                    scope=scope,
+                    sources=sources,
+                )
+                artifact_token = set_current_turn_id(active_turn_id)
             await self._observe_turn_start_context(
                 agent_id=agent_id,
                 thread_id=thread_id,
@@ -549,9 +792,12 @@ class GlobalProcessor:
                 phase="context",
                 trajectory_enabled=True,
             )
+        artifact_token_held = artifact_token
         try:
             yield turn
         finally:
+            if artifact_token_held is not None:
+                reset_current_turn_id(artifact_token_held)
             if enabled and turn.thread_id and (not finish_only_if_observed or turn.observed):
                 await self._afinish_trajectory(
                     thread_id=turn.thread_id,
@@ -1491,6 +1737,7 @@ class GlobalProcessor:
                         user_id=user_id,
                         session_key=session_key,
                         channel_type=channel_type,
+                        turn_id=self._current_title_turn_id(thread_id) or "",
                     ),
                     chunk_observer=traj.chunk_observer,
                 )
@@ -1869,6 +2116,7 @@ class GlobalProcessor:
                                     user_id=user_id,
                                     session_key=session_key,
                                     channel_type=channel_type,
+                                    turn_id=self._current_title_turn_id(thread_id) or "",
                                 ),
                             )
                             request_payload["pending_id"] = record.pending_id
@@ -2469,11 +2717,34 @@ class GlobalProcessor:
             payload=str(exc),
         )
 
+    def _current_title_turn_id(self, thread_id: str) -> str | None:
+        """Turn id to stamp ``threads.title_turn_id`` with, when resolvable."""
+        meta = self._active_turn_meta.get(thread_id)
+        if meta and meta[0]:
+            return str(meta[0])
+        current = getattr(self._trajectory_service, "current_turn_id", None)
+        if callable(current):
+            try:
+                turn_id = current(thread_id)
+            except Exception:
+                turn_id = None
+            if turn_id:
+                return str(turn_id)
+        return None
+
     def _touch_thread_after_turn(self, thread_id: str, title_source: str | None) -> None:
         self._thread_registry.touch_last_active(thread_id)
         # An in-flight AI title must not be overwritten by the raw question.
         if title_source and thread_id not in self._title_inflight:
-            self._thread_registry.set_title_if_null(thread_id, title_source)
+            title_turn_id = self._current_title_turn_id(thread_id)
+            if title_turn_id:
+                self._thread_registry.set_title_if_null(
+                    thread_id,
+                    title_source,
+                    title_turn_id=title_turn_id,
+                )
+            else:
+                self._thread_registry.set_title_if_null(thread_id, title_source)
 
     def _plain_title(self, thread_id: str) -> str | None:
         """Stored title, or ``None`` when the thread is still untitled.
@@ -2510,7 +2781,13 @@ class GlobalProcessor:
         # while the model title is still running, and let that task replace it.
         fallback = clip_thread_title(text)
         if fallback:
-            self._thread_registry.set_title_if_null(thread_id, fallback)
+            title_turn_id = self._current_title_turn_id(thread_id)
+            if title_turn_id:
+                self._thread_registry.set_title_if_null(
+                    thread_id, fallback, title_turn_id=title_turn_id
+                )
+            else:
+                self._thread_registry.set_title_if_null(thread_id, fallback)
         self._title_inflight.add(thread_id)
 
         async def _run() -> None:
@@ -2568,8 +2845,18 @@ class GlobalProcessor:
         if latest and latest != fallback:
             return
         if latest != final:
+            title_turn_id = self._current_title_turn_id(thread_id)
             if latest:
-                self._thread_registry.update_title(thread_id, final)
+                if title_turn_id:
+                    self._thread_registry.update_title(
+                        thread_id, final, title_turn_id=title_turn_id
+                    )
+                else:
+                    self._thread_registry.update_title(thread_id, final)
+            elif title_turn_id:
+                self._thread_registry.set_title_if_null(
+                    thread_id, final, title_turn_id=title_turn_id
+                )
             else:
                 self._thread_registry.set_title_if_null(thread_id, final)
         stored = self._plain_title(thread_id)
@@ -2643,6 +2930,28 @@ class GlobalProcessor:
         await self._atouch_thread_after_turn(thread_id, title_source)
         await self._record_turn_history(thread_id, tracker)
 
+    def _scope_from_projected_inputs(self, inputs: list[Any]) -> str:
+        for item in inputs:
+            raw = str(getattr(item, "message_json", "") or "")
+            if not raw:
+                continue
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            data = parsed.get("data") if isinstance(parsed, dict) else None
+            kwargs = data.get("additional_kwargs") if isinstance(data, dict) else None
+            if not isinstance(kwargs, dict):
+                continue
+            ctx = kwargs.get(COMPOSER_CTX_KEY)
+            if isinstance(ctx, dict) and any(
+                ctx.get(key) for key in ("knowledgeBaseIds", "connectors")
+            ):
+                return "personal"
+            if kwargs.get(INBOUND_ATTACHMENTS_KEY):
+                return "personal"
+        return "none"
+
     async def _record_turn_history(
         self,
         thread_id: str,
@@ -2658,6 +2967,31 @@ class GlobalProcessor:
             return
         try:
             inputs = tracker.inputs
+            active = self._active_turn_meta.pop(thread_id, None)
+            if active is not None and active[0]:
+                turn_id, scope, actor_id = active
+            else:
+                turn_id = new_ulid()
+                scope = self._scope_from_projected_inputs(inputs)
+                actor_id = active[2] if active is not None else 0
+                if active is not None:
+                    self._record_turn_resources(
+                        thread_id=thread_id,
+                        turn_id=turn_id,
+                        actor_user_id=actor_id,
+                        scope=scope,
+                        sources=[],
+                    )
+            inputs = [
+                replace(
+                    item,
+                    turn_id=item.turn_id or turn_id,
+                    resource_scope=item.resource_scope
+                    if item.resource_scope and item.resource_scope != "legacy"
+                    else scope,
+                )
+                for item in inputs
+            ]
             await self._offloop(self._thread_message_repo.append_if_ready, thread_id, inputs)
         except Exception:
             # History projection is a read optimization and must never turn a

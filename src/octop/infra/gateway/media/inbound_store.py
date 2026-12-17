@@ -419,15 +419,21 @@ def build_timestamped_inbound_name(filename: str, *, now: int | None = None) -> 
     return f"{ts}_{display}"
 
 
-async def _unique_inbound_path(workspace: BackendWorkspace, stored_name: str) -> str:
+async def _unique_inbound_path(
+    workspace: BackendWorkspace,
+    stored_name: str,
+    *,
+    base_dir: str = INBOUND_DIR,
+) -> str:
     """Pick ``inbound/{name}``, or ``inbound/{stem}-{n}{suffix}`` on collision."""
-    candidate = f"{INBOUND_DIR}/{stored_name}"
+    base = base_dir.strip("/") or INBOUND_DIR
+    candidate = f"{base}/{stored_name}"
     if not await workspace.aexists(candidate):
         return candidate
     stem = Path(stored_name).stem
     suffix = Path(stored_name).suffix
     for index in range(2, 1000):
-        alt = f"{INBOUND_DIR}/{stem}-{index}{suffix}"
+        alt = f"{base}/{stem}-{index}{suffix}"
         if not await workspace.aexists(alt):
             return alt
     raise OctopError(ErrorCode.INTERNAL_ERROR, f"cannot allocate unique path for {stored_name!r}")
@@ -440,6 +446,7 @@ async def write_inbound(
     filename: str,
     media_type: str,
     max_bytes: int | None = None,
+    base_dir: str = INBOUND_DIR,
 ) -> InboundFile:
     """Persist bytes under ``inbound/{unix_ts}_{original}``."""
     validate_inbound_size(data, max_bytes=max_bytes)
@@ -449,7 +456,7 @@ async def write_inbound(
     if not Path(display_name).suffix:
         display_name = f"{display_name}{inbound_extension(display_name, normalized_type)}"
     stored_name = build_timestamped_inbound_name(display_name)
-    path = await _unique_inbound_path(workspace, stored_name)
+    path = await _unique_inbound_path(workspace, stored_name, base_dir=base_dir)
     await workspace.aupload_bytes(path, data)
     return InboundFile(
         path=path,

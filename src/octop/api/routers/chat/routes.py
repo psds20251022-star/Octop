@@ -240,7 +240,10 @@ async def resume_hitl(
     server: Any = Depends(get_server),
 ) -> StreamingResponse:
     """Resume a paused human-in-the-loop tool approval and stream subsequent chunks."""
-    from octop.api.routers.chat.history import _require_thread  # noqa: PLC0415
+    from octop.api.routers.chat.history import (  # noqa: PLC0415
+        _hitl_record_visible,
+        _require_thread,
+    )
 
     thread_row = _require_thread(server, agent_id, body.thread_id, user, None)
     processor = server.app_runtime.gateway.processor
@@ -252,7 +255,7 @@ async def resume_hitl(
         user_id=None if thread_row.contributed else user.id,
         pending_id=requested_id or None,
     )
-    if requested_id and pending is None:
+    if pending is None or not _hitl_record_visible(server, pending, user.id):
         from octop.i18n.domains.slash import tr as slash_tr  # noqa: PLC0415
         from octop.infra.utils.locale import normalize_locale  # noqa: PLC0415
 

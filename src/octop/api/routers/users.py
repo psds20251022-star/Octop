@@ -479,6 +479,9 @@ async def _batch_apply_one(
             code=exc.code.value,
             error=exc.message,
         )
+    from octop.infra.access.events import AccessInvalidation, emit  # noqa: PLC0415
+
+    emit(AccessInvalidation(kind="user", user_id=user_id))
     return UserBatchItemResult(user_id=user_id, ok=True)
 
 
@@ -612,6 +615,9 @@ async def patch_user(
     policy_kwargs = _policy_kwargs_from_body(body)
     if policy_kwargs:
         await server.user_manager.set_resource_policy(row.username, **policy_kwargs)
+    from octop.infra.access.events import AccessInvalidation, emit  # noqa: PLC0415
+
+    emit(AccessInvalidation(kind="user", user_id=user_id))
     updated = server.user_manager.get_row(user_id)
     assert updated is not None
     return _row_to_dict(
@@ -675,6 +681,9 @@ async def delete_user(
         raise OctopError(ErrorCode.NOT_FOUND, "user not found")
     registry = getattr(getattr(server, "app_runtime", None), "agent_registry", None)
     await server.user_manager.remove(row.username, agent_manager=registry)
+    from octop.infra.access.events import AccessInvalidation, emit  # noqa: PLC0415
+
+    emit(AccessInvalidation(kind="user", user_id=user_id))
 
 
 @router.post("/{user_id}/avatar", status_code=201)

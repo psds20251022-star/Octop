@@ -83,6 +83,9 @@ class HitlPendingRecord:
     # Resume still targets the member agent and ``room~member`` thread.
     resume_agent_id: str | None = None
     resume_thread_id: str | None = None
+    # Trajectory turn id of the paused turn, used to keep personal-layer turns
+    # invisible (and unresumable) for other members.
+    turn_id: str = ""
 
 
 @dataclass
@@ -110,6 +113,7 @@ class HitlPendingStore:
             ask_answers=list(record.ask_answers),
             resume_agent_id=record.resume_agent_id,
             resume_thread_id=record.resume_thread_id,
+            turn_id=record.turn_id,
             created_at=record.created_at,
         )
 
@@ -129,6 +133,7 @@ class HitlPendingStore:
             ask_answers=list(row.ask_answers),
             resume_agent_id=row.resume_agent_id,
             resume_thread_id=row.resume_thread_id,
+            turn_id=row.turn_id,
         )
 
     def _snapshot(self) -> dict[str, tuple[Any, ...]]:
@@ -139,6 +144,7 @@ class HitlPendingStore:
                 tuple(record.ask_answers),
                 record.resume_agent_id,
                 record.resume_thread_id,
+                record.turn_id,
                 record.thread_id,
                 record.agent_id,
                 record.session_key,
@@ -184,6 +190,7 @@ class HitlPendingStore:
         review_configs: list[dict[str, Any]] | None,
         resume_agent_id: str | None = None,
         resume_thread_id: str | None = None,
+        turn_id: str = "",
     ) -> HitlPendingRecord:
         self._gc()
         # A new pause replaces only the same slot. Two team members share the
@@ -204,6 +211,8 @@ class HitlPendingStore:
                     existing.resume_agent_id = resume_agent_id
                 if resume_thread_id:
                     existing.resume_thread_id = resume_thread_id
+                if turn_id and not existing.turn_id:
+                    existing.turn_id = turn_id
                 return existing
         for existing in list(self._records.values()):
             if not _same_pause_slot(
@@ -229,6 +238,7 @@ class HitlPendingStore:
             created_at=time.time(),
             resume_agent_id=resume_agent_id,
             resume_thread_id=resume_thread_id,
+            turn_id=turn_id,
         )
         self._records[pending_id] = record
         return record

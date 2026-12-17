@@ -146,6 +146,7 @@ async def test_peer_cannot_mutate_shared_agent_workspace_or_skills(env) -> None:
 
 
 async def test_peer_can_read_shared_agent_inbound_attachment(env) -> None:
+    """Owner inbound attachments stay private; explicit project scope is shared."""
     client, owner_auth, peer_auth, agent_id = await _shared_agent(env)
     response = await client.patch(
         f"/api/agents/{agent_id}",
@@ -158,25 +159,32 @@ async def test_peer_can_read_shared_agent_inbound_attachment(env) -> None:
         f"/api/agents/{agent_id}/workspace/file",
         headers=owner_auth,
         params={"path": "inbound/shared-attachment.txt"},
-        json={"content": "shared attachment"},
+        json={"content": "owner attachment"},
     )
     assert response.status_code == 200, response.text
 
+    for endpoint in ("file", "download"):
+        response = await client.get(
+            f"/api/agents/{agent_id}/workspace/{endpoint}",
+            headers=peer_auth,
+            params={"path": "inbound/shared-attachment.txt"},
+        )
+        assert response.status_code == 403, response.text
+
+    shared = await client.put(
+        f"/api/agents/{agent_id}/workspace/file",
+        headers=owner_auth,
+        params={"path": "scopes/project/shared.txt"},
+        json={"content": "explicitly shared"},
+    )
+    assert shared.status_code == 200, shared.text
     response = await client.get(
         f"/api/agents/{agent_id}/workspace/file",
         headers=peer_auth,
-        params={"path": "inbound/shared-attachment.txt"},
+        params={"path": "scopes/project/shared.txt"},
     )
     assert response.status_code == 200, response.text
-    assert response.json()["content"] == "shared attachment"
-
-    response = await client.get(
-        f"/api/agents/{agent_id}/workspace/download",
-        headers=peer_auth,
-        params={"path": "inbound/shared-attachment.txt"},
-    )
-    assert response.status_code == 200, response.text
-    assert response.content == b"shared attachment"
+    assert response.json()["content"] == "explicitly shared"
 
 
 async def test_unshare_hides_agent_from_peer(env) -> None:

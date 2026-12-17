@@ -18,13 +18,19 @@ from pydantic import BaseModel, Field
 
 from octop.api.common.content_disposition import content_disposition
 from octop.api.deps import current_user, get_server
-from octop.api.routers.chat.history import _require_thread
+from octop.api.routers.chat.history import (
+    _require_thread,
+    _resolve_thread_access,
+    _view_filter,
+)
 from octop.api.routers.chat.sse import format_sse
 from octop.infra.errors import ErrorCode, OctopError
 from octop.infra.history.trajectory.live import TrajectoryLiveBus
+from octop.infra.history.trajectory.metrics import TrajectoryMetrics, aggregate_metrics
 from octop.infra.history.trajectory.service import TrajectoryService
 from octop.infra.history.trajectory.settings import TRAJECTORY_SSE_REPLAY_MAX
 from octop.infra.history.trajectory.types import TrajectoryEvent
+from octop.infra.security.redact import redact_secrets
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -133,7 +139,8 @@ def _summarize_event(event: TrajectoryEvent) -> dict[str, Any]:
         else:
             summarized[key] = value
     data["payload"] = summarized
-    return data
+    result = redact_secrets(data)
+    return result if isinstance(result, dict) else data
 
 
 def _is_non_owner_shared_viewer(server: Any, agent_id: str, user: Any) -> bool:
@@ -224,15 +231,21 @@ def _jsonl_lines(
     *,
     redact_shared: bool = False,
     workspace_dir: Any = None,
+    view_filter: Any = None,
 ) -> Iterator[str]:
     for line in service.export_jsonl(thread_id):
-        if redact_shared:
-            parsed = json.loads(line)
-            if isinstance(parsed, dict):
-                line = json.dumps(
-                    _redact_shared_event_dict(parsed, workspace_dir=workspace_dir),
-                    ensure_ascii=False,
-                )
+        parsed = json.loads(line)
+        if (
+            view_filter is not None
+            and isinstance(parsed, dict)
+            and not view_filter.filter_events([parsed])
+        ):
+            continue
+        if redact_shared and isinstance(parsed, dict):
+            parsed = _redact_shared_event_dict(parsed, workspace_dir=workspace_dir)
+        if isinstance(parsed, dict):
+            parsed = redact_secrets(parsed)
+            line = json.dumps(parsed, ensure_ascii=False)
         yield line + "\n"
 
 
@@ -283,10 +296,39 @@ async def _iter_trajectory_sse(
     after_seq: int | None,
     redact_shared: bool = False,
     workspace_dir: Any = None,
+    view_filter: Any = None,
+    authorize: Any = None,
 ) -> AsyncIterator[str]:
     bus = _live_bus(service)
     queue = bus.subscribe(thread_id)
     last_seq = _resume_after_seq(after_seq, request.headers.get("last-event-id"))
+
+    def _allowed() -> bool:
+        if authorize is None:
+            return True
+        try:
+            return bool(authorize())
+        except Exception:
+            return False
+
+    async def _metrics_payload(*, refresh: bool) -> dict[str, Any]:
+        if view_filter is not None and getattr(view_filter, "redacted", False):
+            return asdict(
+                TrajectoryMetrics(
+                    turns=0,
+                    steps=0,
+                    llm_duration_ms=None,
+                    tool_duration_ms=None,
+                    ttft_avg_ms=None,
+                    tok_per_s=None,
+                    cache_hit_ratio=None,
+                    input_tokens=None,
+                    output_tokens=None,
+                    cache_read_tokens=None,
+                )
+            )
+        return asdict(await asyncio.to_thread(service.metrics, thread_id, refresh=refresh))
+
     try:
         if last_seq is not None:
             replay = await asyncio.to_thread(
@@ -295,10 +337,15 @@ async def _iter_trajectory_sse(
                 from_seq=last_seq,
                 limit=TRAJECTORY_SSE_REPLAY_MAX,
             )
+            if view_filter is not None:
+                replay = view_filter.filter_events(replay)
             for event in replay:
+                if not _allowed():
+                    return
                 payload = asdict(event)
                 if redact_shared:
                     payload = _redact_shared_event_dict(payload, workspace_dir=workspace_dir)
+                payload = redact_secrets(payload)
                 event_seq = event.seq
                 # Re-emit ``seq == after_seq`` so a same-seq tool upsert that
                 # landed between REST history and this subscribe still reaches
@@ -306,31 +353,55 @@ async def _iter_trajectory_sse(
                 yield _sse_named("event", payload, sse_id=event_seq)
                 if event_seq > last_seq:
                     last_seq = event_seq
-        yield await _metrics_frame(service, thread_id, refresh=True)
+        if not _allowed():
+            return
+        yield format_sse("metrics", await _metrics_payload(refresh=True))
         last_metrics_at = time.monotonic()
+        last_heartbeat_at = time.monotonic()
         while True:
             if await request.is_disconnected():
                 break
+            if not _allowed():
+                break
+            heartbeat_s = max(0.01, float(TRAJECTORY_SSE_HEARTBEAT_S))
+            poll_s = min(0.25, heartbeat_s)
             try:
-                message = await asyncio.wait_for(queue.get(), timeout=TRAJECTORY_SSE_HEARTBEAT_S)
+                message = await asyncio.wait_for(queue.get(), timeout=poll_s)
             except TimeoutError:
-                yield format_sse("heartbeat", {})
+                if not _allowed():
+                    break
+                now = time.monotonic()
+                if now - last_heartbeat_at >= heartbeat_s:
+                    yield format_sse("heartbeat", {})
+                    last_heartbeat_at = now
                 continue
+            if not _allowed():
+                break
             seq = message.get("seq") if isinstance(message, dict) else None
             # Same-seq upserts (tool args→result) must reach the browser; only
             # drop strictly older frames that can appear after a replay race.
             if isinstance(seq, int) and last_seq is not None and seq < last_seq:
                 continue
             outgoing = _client_event_payload(message) if isinstance(message, dict) else message
+            if (
+                view_filter is not None
+                and isinstance(outgoing, dict)
+                and not view_filter.filter_events([outgoing])
+            ):
+                continue
             if redact_shared and isinstance(outgoing, dict):
                 outgoing = _redact_shared_event_dict(outgoing, workspace_dir=workspace_dir)
+            if isinstance(outgoing, dict):
+                outgoing = redact_secrets(outgoing)
             yield _sse_named("event", outgoing, sse_id=seq if isinstance(seq, int) else None)
             if isinstance(seq, int):
                 last_seq = seq
             force_metrics = isinstance(message, dict) and message.get("_final") is True
             now = time.monotonic()
             if force_metrics or now - last_metrics_at >= TRAJECTORY_METRICS_PUSH_INTERVAL_S:
-                yield await _metrics_frame(service, thread_id, refresh=force_metrics)
+                if not _allowed():
+                    break
+                yield format_sse("metrics", await _metrics_payload(refresh=force_metrics))
                 last_metrics_at = now
     except asyncio.CancelledError:
         raise
@@ -364,7 +435,9 @@ async def get_thread_trajectory(
     include clipped tool ``args`` / ``result`` for ledger rendering. Use the
     event detail endpoint for full payloads.
     """
-    _require_thread(server, agent_id, thread_id, user, as_user)
+    row = _require_thread(server, agent_id, thread_id, user, as_user)
+    access = _resolve_thread_access(server, agent_id, thread_id, user, as_user, row=row)
+    view_filter = _view_filter(server, access)
     page_limit = _clamp_limit(limit)
     parsed_kinds = _parse_kinds(kinds)
     service = _trajectory_service(server)
@@ -380,6 +453,8 @@ async def get_thread_trajectory(
     events = await asyncio.to_thread(_list)
     has_more = len(events) > page_limit
     page = events[1:] if has_more else events
+    if view_filter.redacted:
+        page = view_filter.filter_events(page)
     redact_shared = _is_non_owner_shared_viewer(server, agent_id, user)
     ws_dir = _agent_workspace_dir(server, agent_id) if redact_shared else None
     serialized = []
@@ -410,14 +485,18 @@ async def get_trajectory_event(
     server: Any = Depends(get_server),
 ) -> TrajectoryEventOut:
     """Return one trajectory event with its full payload."""
-    _require_thread(server, agent_id, thread_id, user, as_user)
+    row = _require_thread(server, agent_id, thread_id, user, as_user)
+    access = _resolve_thread_access(server, agent_id, thread_id, user, as_user, row=row)
     event = _trajectory_service(server).get_event(event_id)
     if event is None or event.thread_id != thread_id or event.agent_id != agent_id:
+        raise OctopError(ErrorCode.NOT_FOUND, f"event {event_id!r} not found")
+    view_filter = _view_filter(server, access)
+    if view_filter.redacted and not view_filter.filter_events([event]):
         raise OctopError(ErrorCode.NOT_FOUND, f"event {event_id!r} not found")
     data = asdict(event)
     if _is_non_owner_shared_viewer(server, agent_id, user):
         data = _redact_shared_event_dict(data, workspace_dir=_agent_workspace_dir(server, agent_id))
-    return TrajectoryEventOut.model_validate(data)
+    return TrajectoryEventOut.model_validate(redact_secrets(data))
 
 
 @router.get(
@@ -433,9 +512,19 @@ async def get_trajectory_metrics(
     server: Any = Depends(get_server),
 ) -> TrajectoryMetricsOut:
     """Return aggregated session metrics for a thread's trajectory ledger."""
-    _require_thread(server, agent_id, thread_id, user, as_user)
+    row = _require_thread(server, agent_id, thread_id, user, as_user)
+    access = _resolve_thread_access(server, agent_id, thread_id, user, as_user, row=row)
     service = _trajectory_service(server)
-    metrics = await asyncio.to_thread(service.metrics, thread_id)
+    view_filter = _view_filter(server, access)
+    if view_filter.redacted:
+
+        def _filtered_metrics() -> Any:
+            events = service.list_events(thread_id, before_seq=None, limit=100_000, kinds=None)
+            return aggregate_metrics(view_filter.filter_events(events))
+
+        metrics = await asyncio.to_thread(_filtered_metrics)
+    else:
+        metrics = await asyncio.to_thread(service.metrics, thread_id)
     return TrajectoryMetricsOut.model_validate(asdict(metrics))
 
 
@@ -460,10 +549,20 @@ async def stream_thread_trajectory(
     Emits SSE ``event``, ``metrics``, and ``heartbeat`` frames. Resume with
     ``after_seq`` or the ``Last-Event-ID`` header (seq). Disconnect unsubscribes.
     """
-    _require_thread(server, agent_id, thread_id, user, as_user)
+    row = _require_thread(server, agent_id, thread_id, user, as_user)
+    access = _resolve_thread_access(server, agent_id, thread_id, user, as_user, row=row)
+    view_filter = _view_filter(server, access)
     service = _trajectory_service(server)
     redact_shared = _is_non_owner_shared_viewer(server, agent_id, user)
     ws_dir = _agent_workspace_dir(server, agent_id) if redact_shared else None
+
+    def _authorize() -> bool:
+        try:
+            fresh = _resolve_thread_access(server, agent_id, thread_id, user, as_user)
+            fresh.require("read")
+            return True
+        except Exception:
+            return False
 
     async def gen() -> AsyncIterator[str]:
         async for frame in _iter_trajectory_sse(
@@ -473,6 +572,8 @@ async def stream_thread_trajectory(
             after_seq=after_seq,
             redact_shared=redact_shared,
             workspace_dir=ws_dir,
+            view_filter=view_filter,
+            authorize=_authorize,
         ):
             yield frame
 
@@ -500,7 +601,9 @@ async def export_thread_trajectory(
     server: Any = Depends(get_server),
 ) -> StreamingResponse | JSONResponse:
     """Download the full trajectory ledger. Default ``jsonl``; ``json`` returns an array."""
-    _require_thread(server, agent_id, thread_id, user, as_user)
+    row = _require_thread(server, agent_id, thread_id, user, as_user)
+    access = _resolve_thread_access(server, agent_id, thread_id, user, as_user, row=row)
+    view_filter = _view_filter(server, access)
     service = _trajectory_service(server)
     redact_shared = _is_non_owner_shared_viewer(server, agent_id, user)
     ws_dir = _agent_workspace_dir(server, agent_id) if redact_shared else None
@@ -510,14 +613,20 @@ async def export_thread_trajectory(
 
         def _load_json() -> list[Any]:
             items = [json.loads(line) for line in service.export_jsonl(thread_id)]
-            if not redact_shared:
-                return items
-            return [
-                _redact_shared_event_dict(item, workspace_dir=ws_dir)
-                if isinstance(item, dict)
-                else item
-                for item in items
-            ]
+            if view_filter.redacted:
+                items = [
+                    item
+                    for item in items
+                    if not isinstance(item, dict) or view_filter.filter_events([item])
+                ]
+            if redact_shared:
+                items = [
+                    _redact_shared_event_dict(item, workspace_dir=ws_dir)
+                    if isinstance(item, dict)
+                    else item
+                    for item in items
+                ]
+            return [redact_secrets(item) for item in items]
 
         payload = await asyncio.to_thread(_load_json)
         return JSONResponse(
@@ -526,7 +635,13 @@ async def export_thread_trajectory(
         )
     filename = f"trajectory-{thread_id}-{stamp}.jsonl"
     return StreamingResponse(
-        _jsonl_lines(service, thread_id, redact_shared=redact_shared, workspace_dir=ws_dir),
+        _jsonl_lines(
+            service,
+            thread_id,
+            redact_shared=redact_shared,
+            workspace_dir=ws_dir,
+            view_filter=view_filter,
+        ),
         media_type="application/x-ndjson",
         headers={"Content-Disposition": content_disposition(filename)},
     )

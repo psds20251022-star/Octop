@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from octop.infra.db.pool import DatabasePool
 from octop.infra.db.repos._base import (
@@ -54,6 +55,7 @@ class ThreadRow:
     pending_plan_path: str | None = None
     hitl_policy: str | None = None
     contributed: bool = False
+    title_turn_id: str | None = None
 
     @classmethod
     def from_row(cls, r: DbRow) -> ThreadRow:
@@ -77,6 +79,10 @@ class ThreadRow:
             contributed = bool(r["contributed"])
         except (KeyError, IndexError):
             contributed = False
+        try:
+            raw_title_turn = r["title_turn_id"]
+        except (KeyError, IndexError):
+            raw_title_turn = None
         return cls(
             id=r["id"],
             thread_id=r["thread_id"],
@@ -96,6 +102,7 @@ class ThreadRow:
             pending_plan_path=str(pending_plan_path) if pending_plan_path else None,
             hitl_policy=str(hitl_policy) if hitl_policy else None,
             contributed=contributed,
+            title_turn_id=str(raw_title_turn) if raw_title_turn else None,
         )
 
 
@@ -294,6 +301,36 @@ class ThreadRepo:
             ).fetchall()
         return map_rows(rows, ThreadRow)
 
+    def list_for_viewer(
+        self,
+        *,
+        agent_id: str,
+        user_id: int,
+        audience: object,
+        limit: int = 50,
+    ) -> list[ThreadRow]:
+        """Audience-aware SQL filtering for personal / shared / project threads."""
+        audience_value = str(getattr(audience, "value", audience) or "personal").strip().lower()
+        if audience_value == "project":
+            where = "1 = 1"
+            params: tuple[object, ...] = ()
+        elif audience_value == "shared_expert":
+            where = "(user_id = ? OR contributed = 1)"
+            params = (user_id,)
+        else:
+            where = "user_id = ?"
+            params = (user_id,)
+        sql = (
+            "SELECT * FROM threads WHERE agent_id = ? "
+            f"AND {where} "
+            "ORDER BY pinned DESC, "
+            "CASE WHEN last_active > 0 THEN last_active ELSE created_at END DESC, "
+            "thread_id DESC LIMIT ?"
+        )
+        with self._db.connect() as conn:
+            rows = conn.execute(sql, (agent_id, *params, limit)).fetchall()
+        return map_rows(rows, ThreadRow)
+
     def set_contributed(self, thread_id: str, contributed: bool) -> None:
         with self._db.transaction() as conn:
             conn.execute(
@@ -326,19 +363,34 @@ class ThreadRepo:
             ).fetchone()
         return ThreadRow.from_row(row) if row else None
 
-    def set_title_if_null(self, thread_id: str, title: str) -> None:
+    def set_title_if_null(
+        self, thread_id: str, title: str, *, title_turn_id: str | None = None
+    ) -> None:
         with self._db.transaction() as conn:
-            conn.execute(
-                "UPDATE threads SET title = ? WHERE thread_id = ? AND title IS NULL",
-                (clip_thread_title(title), thread_id),
-            )
+            if title_turn_id is not None:
+                conn.execute(
+                    "UPDATE threads SET title = ?, title_turn_id = ? "
+                    "WHERE thread_id = ? AND title IS NULL",
+                    (clip_thread_title(title), title_turn_id, thread_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE threads SET title = ? WHERE thread_id = ? AND title IS NULL",
+                    (clip_thread_title(title), thread_id),
+                )
 
-    def update_title(self, thread_id: str, title: str) -> None:
+    def update_title(self, thread_id: str, title: str, *, title_turn_id: str | None = None) -> None:
         with self._db.transaction() as conn:
-            conn.execute(
-                "UPDATE threads SET title = ? WHERE thread_id = ?",
-                (clip_thread_title(title), thread_id),
-            )
+            if title_turn_id is not None:
+                conn.execute(
+                    "UPDATE threads SET title = ?, title_turn_id = ? WHERE thread_id = ?",
+                    (clip_thread_title(title), title_turn_id, thread_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE threads SET title = ? WHERE thread_id = ?",
+                    (clip_thread_title(title), thread_id),
+                )
 
     def set_pinned(self, thread_id: str, pinned: bool) -> None:
         with self._db.transaction() as conn:
@@ -391,16 +443,30 @@ class ThreadRepo:
     def append_artifacts(
         self,
         thread_id: str,
-        paths: Sequence[str],
+        artifacts: Sequence[ThreadArtifact | str | Mapping[str, Any]],
         *,
         agent_id: str = "",
     ) -> None:
-        aid = (agent_id or "").strip()
-        incoming = [
-            ThreadArtifact(path=p.strip(), agent_id=aid)
-            for p in paths
-            if isinstance(p, str) and p.strip()
-        ]
+        incoming: list[ThreadArtifact] = []
+        for item in artifacts:
+            if isinstance(item, ThreadArtifact):
+                path = item.path.strip()
+                if not path:
+                    continue
+                incoming.append(
+                    ThreadArtifact(
+                        path=path,
+                        agent_id=(item.agent_id or (agent_id or "")).strip(),
+                        scope=(item.scope or "legacy").strip(),
+                        owner_user_id=item.owner_user_id,
+                        turn_id=(item.turn_id or "").strip(),
+                    )
+                )
+                continue
+            raw = item.get("path") if isinstance(item, Mapping) else item
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            incoming.append(ThreadArtifact(path=raw.strip(), agent_id=(agent_id or "").strip()))
         if not incoming:
             return
         with self._db.transaction() as conn:

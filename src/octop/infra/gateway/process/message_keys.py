@@ -21,6 +21,9 @@ CHECKPOINT_TS_KEY = "checkpoint_ts"
 # Persisted on AIMessage.additional_kwargs when a stream fails mid-turn.
 STREAM_ERROR_FLAG = "octop_stream_error"
 STREAM_ERROR_CODE_KEY = "error_code"
+# Per-turn resource layer marker (thread_turn_resources / thread_messages).
+TURN_ID_KEY = "octop_turn_id"
+RESOURCE_SCOPE_KEY = "octop_resource_scope"
 
 
 def parse_checkpoint_ts_ms(raw: Any) -> int | None:

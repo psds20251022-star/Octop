@@ -233,11 +233,38 @@ class GroupAccess:
         cleaned = self.validate_visibility(visibility, group_ids)
         if visibility in {VISIBILITY_ALL, VISIBILITY_OWNER}:
             self._grants.delete_resource(resource_type, resource_key)
-            return
-        self._grants.replace(resource_type, resource_key, cleaned)
+        else:
+            self._grants.replace(resource_type, resource_key, cleaned)
+        from octop.infra.access.events import (  # noqa: PLC0415
+            AccessInvalidation,
+            emit,
+        )
+
+        if resource_type == RESOURCE_EXPERT:
+            emit(AccessInvalidation(kind="agent", agent_id=resource_key))
+        else:
+            emit(
+                AccessInvalidation(
+                    kind="resource_grant",
+                    resource_type=resource_type,
+                    resource_key=resource_key,
+                )
+            )
 
     def clear(self, resource_type: str, resource_key: str) -> None:
         self._grants.delete_resource(resource_type, resource_key)
+        from octop.infra.access.events import AccessInvalidation, emit  # noqa: PLC0415
+
+        if resource_type == RESOURCE_EXPERT:
+            emit(AccessInvalidation(kind="agent", agent_id=resource_key))
+        else:
+            emit(
+                AccessInvalidation(
+                    kind="resource_grant",
+                    resource_type=resource_type,
+                    resource_key=resource_key,
+                )
+            )
 
 
 def expert_visible_to(

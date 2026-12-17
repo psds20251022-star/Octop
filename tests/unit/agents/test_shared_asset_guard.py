@@ -507,3 +507,203 @@ def test_workspace_file_is_protected_archive_oversized_and_renamed(
     assert workspace_file_is_protected_archive(ws, "outbound/clean.zip")
     # Non-archive file exceeding archive cap still allowed!
     assert not workspace_file_is_protected_archive(ws, "outbound/plain.bin")
+
+
+def test_is_private_legacy_path_fails_closed_for_non_owner() -> None:
+    from octop.infra.agents.middleware.shared_asset_guard import _is_private_legacy_path
+
+    ws_dir = "/home/owner/ws"
+    # Cross-thread scoped content, checkpoints, auth tokens and unregistered
+    # nested legacy paths are private (fail closed) for non-owners.
+    for blocked in (
+        "scopes/threads/thr_other/inbound/x.txt",
+        "scopes/threads/thr_other/artifacts/out.pdf",
+        ".octop/file_checkpoints/thr/m1/state.json",
+        ".octop/auth/tokens.json",
+        ".octop/sessions/db.sqlite",
+        "notes/secret.txt",
+        "foo/bar/baz.pdf",
+        "reports/q1.md",
+        "secret.txt",
+        "",
+    ):
+        assert _is_private_legacy_path(blocked, ws_dir, 20), f"expected private: {blocked}"
+    # Current-user scope, project scope and skill trees stay readable.
+    for allowed in (
+        "scopes/users/20/notes.txt",
+        "scopes/project/shared.md",
+        "skills/my-skill/SKILL.md",
+        "_builtin_skills/pptx/SKILL.md",
+        ".octop/skills/pptx/SKILL.md",
+        "outbound/report.pptx",
+    ):
+        assert not _is_private_legacy_path(allowed, ws_dir, 20), f"expected readable: {allowed}"
+
+
+@pytest.mark.asyncio
+async def test_middleware_blocks_non_owner_shell_and_private_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "secret.txt").write_text("x", encoding="utf-8")
+
+    mw = SharedAgentAssetGuardMiddleware(
+        owner_user_id=10,
+        user_repo=_FakeUserRepo({10: "user", 20: "user"}),
+        workspace=_FakeWorkspace(tmp_path),
+    )
+    monkeypatch.setattr(
+        "octop.infra.agents.middleware.shared_asset_guard.configurable_user_id",
+        lambda: 20,
+    )
+    called: list[str] = []
+
+    async def _ok_handler(req: Any) -> ToolMessage:
+        called.append(req.tool_call["name"])
+        return ToolMessage(content="ok", tool_call_id=req.tool_call["id"])
+
+    def _req(name: str, args: dict[str, Any]) -> Any:
+        return SimpleNamespace(tool_call={"id": "tc-1", "name": name, "args": args})
+
+    # Non-owner: shell fails closed, private legacy reads blocked.
+    for name, args in (
+        ("execute", {"command": "cat notes/secret.txt"}),
+        ("execute", {"command": "ls scopes/threads"}),
+        ("read_file", {"file_path": "notes/secret.txt"}),
+        ("grep", {"path": "scopes/threads/thr_other/inbound"}),
+        ("glob", {"path": ".octop/file_checkpoints"}),
+        ("read_file", {"file_path": f"{tmp_path}/notes/secret.txt"}),
+    ):
+        res = await mw.awrap_tool_call(_req(name, args), _ok_handler)
+        assert isinstance(res, ToolMessage) and res.status == "error", f"should block {name} {args}"
+    assert called == []
+
+
+@pytest.mark.asyncio
+async def test_middleware_blocks_non_owner_writes_and_env_reads(tmp_path: Path) -> None:
+    (tmp_path / "scopes" / "users" / "99").mkdir(parents=True)
+    (tmp_path / "scopes" / "users" / "99" / "priv.md").write_text("x", encoding="utf-8")
+    (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
+    (tmp_path / "inbound").mkdir()
+    (tmp_path / "inbound" / "victim.png").write_bytes(b"png")
+
+    mw = SharedAgentAssetGuardMiddleware(
+        owner_user_id=10,
+        user_repo=_FakeUserRepo({10: "user", 20: "user"}),
+        workspace=_FakeWorkspace(tmp_path),
+    )
+    monkeypatch_target = "octop.infra.agents.middleware.shared_asset_guard.configurable_user_id"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(monkeypatch_target, lambda: 20)
+        called: list[str] = []
+
+        async def _ok_handler(req: Any) -> ToolMessage:
+            called.append(req.tool_call["name"])
+            return ToolMessage(content="ok", tool_call_id=req.tool_call["id"])
+
+        def _req(name: str, args: dict[str, Any]) -> Any:
+            return SimpleNamespace(tool_call={"id": "tc-1", "name": name, "args": args})
+
+        for name, args in (
+            ("write_file", {"file_path": "scopes/users/99/priv.md", "content": "x"}),
+            ("delete", {"filepath": "scopes/users/99/priv.md"}),
+            ("move_file", {"source": "inbound/victim.png", "destination": "outbound/stolen.png"}),
+            ("read_env_file", {"file": ".env"}),
+            ("read_file", {"file_path": ".env"}),
+        ):
+            res = await mw.awrap_tool_call(_req(name, args), _ok_handler)
+            assert isinstance(res, ToolMessage) and res.status == "error", (
+                f"should block {name} {args}"
+            )
+        assert called == []
+
+
+@pytest.mark.asyncio
+async def test_middleware_normalizes_prefixed_tool_names(tmp_path: Path) -> None:
+    mw = SharedAgentAssetGuardMiddleware(
+        owner_user_id=10,
+        user_repo=_FakeUserRepo({10: "user", 20: "user"}),
+        workspace=_FakeWorkspace(tmp_path),
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            "octop.infra.agents.middleware.shared_asset_guard.configurable_user_id",
+            lambda: 20,
+        )
+
+        async def _ok_handler(req: Any) -> ToolMessage:
+            return ToolMessage(content="ok", tool_call_id=req.tool_call["id"])
+
+        def _req(name: str, args: dict[str, Any]) -> Any:
+            return SimpleNamespace(tool_call={"id": "tc-1", "name": name, "args": args})
+
+        for name in (
+            "mcp__octop-files__read_file",
+            "subagent/read_file",
+            "mcp__octop-files__execute",
+            "mcp__octop-files__write_file",
+        ):
+            args: dict[str, Any] = {"file_path": "notes/secret.txt"}
+            if "execute" in name:
+                args = {"command": "cat notes/secret.txt"}
+            if "write_file" in name:
+                args = {"file_path": "notes/secret.txt", "content": "x"}
+            res = await mw.awrap_tool_call(_req(name, args), _ok_handler)
+            assert isinstance(res, ToolMessage) and res.status == "error", f"should block {name}"
+
+
+@pytest.mark.asyncio
+async def test_team_workspace_mcp_blocks_private_paths_and_shell_for_restricted_turns(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "inbound").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "inbound" / "x.txt").write_text("victim", encoding="utf-8")
+    (tmp_path / "notes").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "notes" / "secret.txt").write_text("s", encoding="utf-8")
+    (tmp_path / "outbound").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "outbound" / "deliverable.md").write_text("public", encoding="utf-8")
+
+    ws = _FakeWorkspace(tmp_path)
+    restricted_scope = TeamWorkspaceScope(
+        host_agent_id="host1",
+        directory=str(tmp_path),
+        execute=True,
+        deliver=True,
+        restrict_shared_assets=True,
+    )
+    for tool_name, arguments in (
+        ("read_file", {"file_path": "inbound/x.txt"}),
+        ("read_file", {"file_path": "notes/secret.txt"}),
+        ("ls", {"path": "scopes/threads/thr_other"}),
+        ("glob", {"path": ".octop/file_checkpoints"}),
+        ("grep", {"path": "notes/secret.txt", "pattern": "s"}),
+        ("read_env_file", {"file": ".env"}),
+        ("execute", {"command": "cat notes/secret.txt"}),
+        ("write_file", {"file_path": "inbound/x.txt", "content": "hijack"}),
+    ):
+        resp = await handle_team_workspace_mcp(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": arguments},
+            },
+            scope=restricted_scope,
+            workspace=ws,
+            backend=object(),
+        )
+        assert resp["result"]["isError"] is True, f"expected blocked: {tool_name} {arguments}"
+
+    # Plain deliverables stay readable for restricted turns.
+    ok_resp = await handle_team_workspace_mcp(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "read_file", "arguments": {"file_path": "outbound/deliverable.md"}},
+        },
+        scope=restricted_scope,
+        workspace=ws,
+        backend=object(),
+    )
+    assert ok_resp["result"]["isError"] is not True

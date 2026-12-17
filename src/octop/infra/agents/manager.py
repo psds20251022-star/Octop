@@ -1037,7 +1037,7 @@ class AgentManager:
                 raise_if_workspace_dir_outside_user_root,
             )
 
-            kind = spec.kind if spec.kind in {"expert", "team", "managed"} else "expert"
+            kind = spec.kind if spec.kind in {"expert", "team", "managed", "project"} else "expert"
             if kind == "managed":
                 from octop.infra.agents.managed import (  # noqa: PLC0415
                     apply_managed_backend,
@@ -1471,6 +1471,14 @@ class AgentManager:
         row = self._repos.agent_repo.get(agent_id)
         if row is None:
             raise OctopError(ErrorCode.AGENT_NOT_FOUND, f"agent {agent_id!r} not found")
+        from octop.infra.access.events import AccessInvalidation, emit  # noqa: PLC0415
+
+        emit(
+            AccessInvalidation(
+                kind="project" if getattr(row, "kind", None) == "project" else "agent",
+                agent_id=agent_id,
+            )
+        )
         return row
 
     def set_icon_url(self, agent_id: str, icon_url: str | None) -> AgentRow:

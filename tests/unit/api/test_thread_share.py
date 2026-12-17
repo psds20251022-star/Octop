@@ -182,6 +182,13 @@ async def test_create_reuses_the_live_link(monkeypatch: pytest.MonkeyPatch) -> N
         server=server,
     )
 
-    assert out == {"active": True, "share_id": share.share_id, "created_at": 3}
+    assert out == {
+        "active": True,
+        "share_id": share.share_id,
+        "created_at": 3,
+        "scope": "personal",
+        "audience": "personal",
+        "requires_login": False,
+    }
     server.services.thread_share_repo.rotate.assert_not_called()
     queued.assert_called_once()

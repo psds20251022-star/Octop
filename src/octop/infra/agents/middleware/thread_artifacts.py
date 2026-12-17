@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar, Token
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -13,19 +14,36 @@ from langgraph.config import get_config
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
+from octop.infra.agents.middleware.token_quota import configurable_user_id
 from octop.infra.agents.threads.artifact import (
     extract_artifact_paths,
     is_artifact_tool_name,
 )
+from octop.infra.utils.thread_artifact import ThreadArtifact
 
 logger = logging.getLogger(__name__)
+
+_TURN_ID: ContextVar[str] = ContextVar("octop_artifact_turn_id", default="")
+
+
+def set_current_turn_id(turn_id: str) -> Token[str]:
+    """Bind the active trajectory turn id used to stamp recorded artifacts."""
+    return _TURN_ID.set(str(turn_id or ""))
+
+
+def reset_current_turn_id(token: Token[str]) -> None:
+    _TURN_ID.reset(token)
+
+
+def current_turn_id() -> str:
+    return _TURN_ID.get()
 
 
 class ArtifactThreadStore(Protocol):
     def append_artifacts(
         self,
         thread_id: str,
-        paths: Sequence[str],
+        artifacts: Sequence[ThreadArtifact | str | Mapping[str, Any]],
         *,
         agent_id: str = "",
     ) -> None: ...
@@ -139,10 +157,11 @@ class ThreadArtifactsMiddleware(AgentMiddleware[Any, Any]):
         if not paths:
             return
         agent_id = self._producer_agent_id()
-        self._append(thread_id, paths, agent_id=agent_id)
+        entries = self._artifact_entries(paths)
+        self._append(thread_id, entries, agent_id=agent_id)
         room = peer_room_thread_id(thread_id)
         if room:
-            self._append(room, paths, agent_id=agent_id)
+            self._append(room, entries, agent_id=agent_id)
         self._maybe_record_pending_plan(thread_id, paths)
 
     def _file_target(self) -> tuple[str, Path] | None:
@@ -177,11 +196,31 @@ class ThreadArtifactsMiddleware(AgentMiddleware[Any, Any]):
             return self._agent_id
         return target[0]
 
-    def _append(self, thread_id: str, paths: Sequence[str], *, agent_id: str) -> None:
+    def _artifact_entries(self, paths: Sequence[str]) -> list[ThreadArtifact]:
+        """Stamp recorded artifacts with scope/owner/turn so views can filter them."""
+        owner = configurable_user_id()
+        turn_id = current_turn_id()
+        return [
+            ThreadArtifact(
+                path=path,
+                scope="thread",
+                owner_user_id=owner if owner is not None and owner > 0 else None,
+                turn_id=turn_id,
+            )
+            for path in paths
+        ]
+
+    def _append(
+        self,
+        thread_id: str,
+        artifacts: Sequence[ThreadArtifact | str | Mapping[str, Any]],
+        *,
+        agent_id: str,
+    ) -> None:
         try:
             self._threads.append_artifacts(
                 thread_id,
-                paths,
+                artifacts,
                 agent_id=agent_id,
             )
         except Exception:

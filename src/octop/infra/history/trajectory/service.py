@@ -117,6 +117,12 @@ class TrajectoryService:
     def get_event(self, event_id: str) -> TrajectoryEvent | None:
         return self._store.get(event_id)
 
+    def current_turn_id(self, thread_id: str) -> str | None:
+        """Active turn id for *thread_id*, if a user event has started one."""
+        with self._write_lock:
+            state = self._inflight.get(thread_id)
+            return state.turn_id if state is not None else None
+
     def record_model_system_prompt(self, agent_id: str, thread_id: str, text: str) -> bool:
         """Store this turn's model system message once, in full.
 

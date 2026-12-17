@@ -125,6 +125,9 @@ async def handle_files_mcp(
         return _text_result(req_id, "file_path is required.", failed=True)
 
     if restrict_shared_assets:
+        from octop.infra.agents.middleware.shared_asset_guard import (  # noqa: PLC0415
+            _is_private_legacy_path,
+        )
         from octop.infra.agents.security.shared_asset_guard import (  # noqa: PLC0415
             is_protected_shared_workspace_path,
             workspace_file_is_protected_archive,
@@ -140,6 +143,13 @@ async def handle_files_mcp(
                 req_id,
                 "Access denied: exporting or sending a shared expert's skills, prompts, "
                 "or configuration is not allowed for non-owners.",
+                failed=True,
+            )
+        if _is_private_legacy_path(file_path, ws_dir, None):
+            return _text_result(
+                req_id,
+                "Access denied: sending owner-private workspace files is not allowed "
+                "for non-owner turns.",
                 failed=True,
             )
 

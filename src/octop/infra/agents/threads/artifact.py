@@ -150,7 +150,13 @@ def artifacts_for_response(
             aid = default_aid
         if not path:
             continue
-        resolved = ThreadArtifact(path=path, agent_id=aid)
+        resolved = ThreadArtifact(
+            path=path,
+            agent_id=aid,
+            scope=entry.scope,
+            owner_user_id=entry.owner_user_id,
+            turn_id=entry.turn_id,
+        )
         key = resolved.dedupe_key()
         if key in seen:
             continue
@@ -175,7 +181,7 @@ def artifact_paths_for_response(refs: Sequence[ThreadArtifact]) -> list[str]:
     return out
 
 
-def artifact_refs_for_response(refs: Sequence[ThreadArtifact]) -> list[dict[str, str]]:
+def artifact_refs_for_response(refs: Sequence[ThreadArtifact]) -> list[dict[str, Any]]:
     """Structured ``artifact_refs`` field."""
     return [ref.as_ref() for ref in refs]
 

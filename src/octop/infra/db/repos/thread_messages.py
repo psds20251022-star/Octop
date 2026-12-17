@@ -15,6 +15,8 @@ class ThreadMessageInput:
     role: str
     message_json: str
     created_at: int
+    turn_id: str = ""
+    resource_scope: str = "legacy"
 
 
 @dataclass(frozen=True)
@@ -24,15 +26,27 @@ class ThreadMessageRow:
     role: str
     message_json: str
     created_at: int
+    turn_id: str = ""
+    resource_scope: str = "legacy"
 
     @classmethod
     def from_row(cls, row: DbRow) -> ThreadMessageRow:
+        try:
+            turn_id = str(row["turn_id"] or "")
+        except (KeyError, IndexError):
+            turn_id = ""
+        try:
+            resource_scope = str(row["resource_scope"] or "legacy")
+        except (KeyError, IndexError):
+            resource_scope = "legacy"
         return cls(
             seq=int(row["seq"]),
             message_id=str(row["message_id"]) if row["message_id"] else None,
             role=str(row["role"]),
             message_json=str(row["message_json"]),
             created_at=int(row["created_at"]),
+            turn_id=turn_id,
+            resource_scope=resource_scope,
         )
 
 
@@ -111,7 +125,7 @@ class ThreadMessageRepo:
         """Read an immutable legacy interval without triggering projection backfill."""
         with self._db.connect() as conn:
             rows = conn.execute(
-                "SELECT seq,message_id,role,message_json,created_at FROM thread_messages "
+                "SELECT seq,message_id,role,message_json,created_at,turn_id,resource_scope FROM thread_messages "
                 "WHERE thread_id=? AND seq>? AND seq<=? ORDER BY seq",
                 (thread_id, start, end),
             ).fetchall()
@@ -229,7 +243,7 @@ class ThreadMessageRepo:
     ) -> tuple[list[ThreadMessageRow], bool]:
         with self._db.connect() as conn:
             rows = conn.execute(
-                "SELECT seq, message_id, role, message_json, created_at "
+                "SELECT seq, message_id, role, message_json, created_at, turn_id, resource_scope "
                 "FROM thread_messages WHERE thread_id = ? "
                 "ORDER BY seq DESC LIMIT ? OFFSET ?",
                 (thread_id, limit + 1, max(0, offset)),
@@ -276,8 +290,9 @@ class ThreadMessageRepo:
                 seq += 1
                 conn.execute(
                     "INSERT INTO thread_messages("
-                    "thread_id, seq, message_id, role, message_json, created_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?)",
+                    "thread_id, seq, message_id, role, message_json, created_at, "
+                    "turn_id, resource_scope"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         thread_id,
                         seq,
@@ -285,6 +300,8 @@ class ThreadMessageRepo:
                         message.role,
                         message.message_json,
                         message.created_at,
+                        getattr(message, "turn_id", "") or "",
+                        getattr(message, "resource_scope", "legacy") or "legacy",
                     ),
                 )
                 inserted += 1
@@ -313,8 +330,9 @@ class ThreadMessageRepo:
                 for index, message in enumerate(messages[start : start + batch_size], start=start):
                     conn.execute(
                         "INSERT INTO thread_messages("
-                        "thread_id, seq, message_id, role, message_json, created_at"
-                        ") VALUES (?, ?, ?, ?, ?, ?)",
+                        "thread_id, seq, message_id, role, message_json, created_at, "
+                        "turn_id, resource_scope"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             thread_id,
                             index + 1,
@@ -322,6 +340,8 @@ class ThreadMessageRepo:
                             message.role,
                             message.message_json,
                             message.created_at,
+                            getattr(message, "turn_id", "") or "",
+                            getattr(message, "resource_scope", "legacy") or "legacy",
                         ),
                     )
         self.mark_projection(thread_id, "ready")

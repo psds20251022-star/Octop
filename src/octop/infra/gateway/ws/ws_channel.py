@@ -160,6 +160,26 @@ class WebSocketChannel(BaseChannel):
             return
 
         starter = resolve_user_id_for_message(message, agent_owner_id=None)
+        # Pre-stream frames (turn.started, the user bubble) cannot rely on the
+        # processor's active-turn metadata yet — classify from message metadata.
+        pre_scope = "none"
+        classifier = getattr(processor, "classify_turn_frame_scope", None)
+        if callable(classifier):
+            try:
+                pre_scope = str(
+                    classifier(
+                        str(message.tenant_id or ""),
+                        message.metadata if isinstance(message.metadata, dict) else None,
+                    )
+                    or "none"
+                )
+            except Exception:
+                logger.debug(
+                    "ws turn frame scope classification failed thread=%s",
+                    thread_id,
+                    exc_info=True,
+                )
+        pre_actor = starter if starter > 0 else 0
         turn_id, started_seq, replaced = self._steer.begin_turn(
             thread_id,
             user_id=starter if starter > 0 else None,
@@ -175,17 +195,25 @@ class WebSocketChannel(BaseChannel):
         try:
             await self._hub.push_to_thread(
                 thread_id,
-                {
-                    "type": "turn.started",
-                    "turn_id": turn_id,
-                    "seq": started_seq,
-                    "phase": "streaming_text",
-                    "thread_id": thread_id,
-                },
+                _stamp_turn_identity(
+                    {
+                        "type": "turn.started",
+                        "turn_id": turn_id,
+                        "seq": started_seq,
+                        "phase": "streaming_text",
+                        "thread_id": thread_id,
+                    },
+                    scope=pre_scope,
+                    actor_id=pre_actor,
+                ),
             )
             await self._hub.push_to_thread(
                 thread_id,
-                _turn_user_frame(message, thread_id, processor),
+                _stamp_turn_identity(
+                    _turn_user_frame(message, thread_id, processor),
+                    scope=pre_scope,
+                    actor_id=pre_actor,
+                ),
             )
             current = message
             while True:
@@ -226,6 +254,9 @@ class WebSocketChannel(BaseChannel):
                         payload = (
                             _with_turn_id(chunk, turn_id) if isinstance(chunk, dict) else chunk
                         )
+                        if isinstance(payload, dict):
+                            scope, actor_id = _active_turn_identity(processor, thread_id)
+                            payload = _stamp_turn_identity(payload, scope=scope, actor_id=actor_id)
                         await self._hub.push_to_thread(thread_id, payload)
                     except Exception:
                         logger.exception(
@@ -312,11 +343,16 @@ class WebSocketChannel(BaseChannel):
                 metadata=err_meta,
             )
             try:
+                err_scope, err_actor = _active_turn_identity(processor, thread_id)
                 await self._hub.push_to_thread(
                     thread_id,
-                    _with_turn_id(
-                        {"type": "error", "message": format_stream_error(exc, locale)},
-                        turn_id,
+                    _stamp_turn_identity(
+                        _with_turn_id(
+                            {"type": "error", "message": format_stream_error(exc, locale)},
+                            turn_id,
+                        ),
+                        scope=err_scope,
+                        actor_id=err_actor,
                     ),
                 )
                 await self._hub.push_to_thread(
@@ -416,6 +452,29 @@ def _with_turn_id(frame: dict[str, Any], turn_id: str) -> dict[str, Any]:
     if not turn_id or frame.get("turn_id"):
         return frame
     return {**frame, "turn_id": turn_id}
+
+
+def _stamp_turn_identity(
+    frame: dict[str, Any],
+    *,
+    scope: str,
+    actor_id: int,
+) -> dict[str, Any]:
+    """Attach the turn's resource scope/actor so the hub can filter personal turns."""
+    if scope in {"personal", "mixed"} and actor_id > 0:
+        return {**frame, "resource_scope": scope, "actor_user_id": actor_id}
+    return frame
+
+
+def _active_turn_identity(processor: Any, thread_id: str) -> tuple[str, int]:
+    getter = getattr(processor, "active_turn_frame_meta", None)
+    if callable(getter):
+        try:
+            scope, actor_id = getter(thread_id)
+            return str(scope or "none"), int(actor_id or 0)
+        except (TypeError, ValueError):
+            return ("none", 0)
+    return ("none", 0)
 
 
 def _turn_user_frame(message: InboundMessage, thread_id: str, processor: Any) -> dict[str, Any]:
