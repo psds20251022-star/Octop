@@ -255,10 +255,7 @@ async def resume_hitl(
         user_id=None if thread_row.contributed else user.id,
         pending_id=requested_id or None,
     )
-    if not _hitl_record_visible(server, pending, user.id):
-        # A member must not resume someone else's personal-layer turn.
-        pending = None
-    if requested_id and pending is None:
+    if pending is None or not _hitl_record_visible(server, pending, user.id):
         from octop.i18n.domains.slash import tr as slash_tr  # noqa: PLC0415
         from octop.infra.utils.locale import normalize_locale  # noqa: PLC0415
 

@@ -79,6 +79,9 @@ def test_migration_029_is_idempotent_and_backfills_share_scope(tmp_path: Path) -
         msg_cols = {
             r["name"] for r in conn.execute("PRAGMA table_info(thread_messages)").fetchall()
         }
+        hitl_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(hitl_pending)").fetchall()
+        }
         tables = {
             r["name"]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -89,6 +92,7 @@ def test_migration_029_is_idempotent_and_backfills_share_scope(tmp_path: Path) -
     assert version == 29
     assert "scope" in cols
     assert {"turn_id", "resource_scope"}.issubset(msg_cols)
+    assert "turn_id" in hitl_cols
     assert {"workspace_objects", "thread_turn_resources"}.issubset(tables)
     assert scope == "project"
 
@@ -599,9 +603,9 @@ def test_hitl_personal_pause_card_visible_only_to_actor(tmp_path: Path) -> None:
     assert _hitl_record_visible(server, personal_card, owner)
     assert not _hitl_record_visible(server, personal_card, other)
 
-    # Cards without a resolvable turn keep the legacy behaviour (team rooms).
+    # Cards without a resolvable turn fail closed for non-actors.
     unclassified = NS(thread_id="thr_hitl", user_id=owner, turn_id="")
-    assert _hitl_record_visible(server, unclassified, other)
+    assert not _hitl_record_visible(server, unclassified, other)
 
     # The coordinator payload helper honours the same predicate.
     from octop.infra.gateway.hitl.coordinator import pending_hitl_payload
@@ -638,3 +642,25 @@ def test_hitl_personal_pause_card_visible_only_to_actor(tmp_path: Path) -> None:
         visible=lambda record: _hitl_record_visible(server, record, owner),
     )
     assert payload is not None and payload["pending_id"] == "p1"
+
+
+def test_hitl_turn_id_survives_pending_repo_reload(tmp_path: Path) -> None:
+    _pool_obj, repos, owner, _other, _admin = _pool(tmp_path)
+    from octop.infra.gateway.hitl.store import HitlPendingStore
+
+    store = HitlPendingStore(repo=repos.hitl_pending_repo)
+    record = store.register(
+        thread_id="thr_hitl",
+        agent_id="project",
+        user_id=owner,
+        session_key="sk",
+        channel_type="dashboard",
+        action_requests=[{"name": "execute", "arguments": {}}],
+        review_configs=None,
+        turn_id="t_personal",
+    )
+
+    reloaded = HitlPendingStore(repo=repos.hitl_pending_repo).get(record.pending_id)
+
+    assert reloaded is not None
+    assert reloaded.turn_id == "t_personal"

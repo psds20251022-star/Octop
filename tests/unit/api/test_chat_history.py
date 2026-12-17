@@ -631,3 +631,34 @@ async def test_shared_thread_hitl_resume_skips_user_filter(
         server=server,
     )
     assert store.resolve_pending_for_thread.call_args.kwargs["user_id"] == 2
+
+
+@pytest.mark.asyncio
+async def test_shared_thread_hitl_resume_rejects_hidden_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from octop.api.routers.chat import routes as routes_mod
+    from octop.api.routers.chat.models import HitlResumeBody
+
+    row = MagicMock(contributed=True, user_id=1)
+    hidden = SimpleNamespace(thread_id="thr", user_id=1, turn_id="t_personal")
+    monkeypatch.setattr(history_mod, "_require_thread", lambda *_a, **_k: row)
+    monkeypatch.setattr(history_mod, "_hitl_record_visible", lambda *_a, **_k: False)
+    monkeypatch.setattr(routes_mod, "resolve_request_locale", lambda _request: "en")
+    server = MagicMock()
+    store = server.app_runtime.gateway.processor.hitl_coordinator.store
+    store.resolve_pending_for_thread.return_value = hidden
+    processor = server.app_runtime.gateway.processor
+    body = HitlResumeBody(thread_id="thr", decisions=[{"type": "approve"}])
+
+    response = await routes_mod.resume_hitl(
+        "agt_1",
+        body,
+        MagicMock(),
+        user=MagicMock(id=2),
+        server=server,
+    )
+    chunks = [chunk async for chunk in response.body_iterator]
+
+    assert "error" in "".join(str(chunk) for chunk in chunks)
+    processor.iter_hitl_resume_chunks.assert_not_called()

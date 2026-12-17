@@ -296,15 +296,15 @@ def _hitl_record_visible(server: Any, record: Any, viewer_id: int | None) -> boo
         return True
     turn_id = str(getattr(record, "turn_id", "") or "")
     if not turn_id:
-        return True
+        return False
     ledger = _ledger_for(server)
     if ledger is None:
-        return True
+        return False
     try:
         scope = str(ledger.get_scopes(getattr(record, "thread_id", "")).get(turn_id, "") or "")
     except Exception:
-        return True
-    return scope not in {"personal", "mixed"}
+        return False
+    return scope in {"none", "project_default"}
 
 
 def _view_filter(server: Any, access: Any, *, public: bool = False) -> ThreadViewFilter:
