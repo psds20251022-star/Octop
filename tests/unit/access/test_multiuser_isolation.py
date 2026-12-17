@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -537,3 +538,103 @@ def test_title_turn_id_persisted_and_redaction_fails_closed(tmp_path: Path) -> N
     # Fail closed: a legacy thread without any title marker stays neutral.
     row2 = NS(thread_id="thr_title", title="My private files", title_turn_id=None)
     assert _redacted_title(server, row2, access=access) == "Conversation"
+
+
+def test_public_view_filter_uses_explicit_thread_id_for_ledger(tmp_path: Path) -> None:
+    _pool_obj, repos, owner, other, _admin = _pool(tmp_path)
+    repos.agent_repo.create(agent_id="project", user_id=owner, name="project", kind="project")
+    repos.agent_repo.set_shared("project", True)
+    repos.thread_repo.insert(
+        thread_id="thr_share",
+        agent_id="project",
+        user_id=owner,
+        channel_type="dashboard",
+        session_key="sk",
+    )
+    ledger = TurnResourceLedger(TurnResourceRepo(repos.db))
+    ledger.record_start(
+        thread_id="thr_share",
+        turn_id="t_personal",
+        actor_user_id=owner,
+        plan=TurnResourcePlan.from_sources([ResourceSource("knowledge_base", "kb_x", "personal")]),
+    )
+    view = ThreadViewFilter(ledger=ledger, access=None, public=True, thread_id="thr_share")
+    messages = [
+        {"role": "user", "content": "ask with secret kb", "_turn_id": "t_personal"},
+        {"role": "assistant", "content": "secret answer", "_turn_id": "t_personal"},
+        {"role": "user", "content": "plain question", "_turn_id": "t_plain"},
+        {"role": "assistant", "content": "plain answer", "_turn_id": "t_plain"},
+    ]
+    out = view.filter_messages(messages)
+    blob = str(out)
+    assert "secret answer" not in blob and "ask with secret kb" not in blob
+    assert "plain question" in blob and "plain answer" in blob
+    assert any(item.get("kind") == "redacted_turn" for item in out)
+
+
+def test_hitl_personal_pause_card_visible_only_to_actor(tmp_path: Path) -> None:
+    _pool_obj, repos, owner, other, _admin = _pool(tmp_path)
+    repos.agent_repo.create(agent_id="project", user_id=owner, name="project", kind="project")
+    repos.agent_repo.set_shared("project", True)
+    repos.thread_repo.insert(
+        thread_id="thr_hitl",
+        agent_id="project",
+        user_id=owner,
+        channel_type="dashboard",
+        session_key="sk",
+    )
+    ledger = TurnResourceLedger(TurnResourceRepo(repos.db))
+    ledger.record_start(
+        thread_id="thr_hitl",
+        turn_id="t_personal",
+        actor_user_id=owner,
+        plan=TurnResourcePlan.from_sources([ResourceSource("knowledge_base", "kb_y", "personal")]),
+    )
+    from types import SimpleNamespace as NS
+
+    from octop.api.routers.chat.history import _hitl_record_visible
+
+    server = NS(services=NS(turn_resource_repo=TurnResourceRepo(repos.db)))
+    personal_card = NS(thread_id="thr_hitl", user_id=owner, turn_id="t_personal")
+    assert _hitl_record_visible(server, personal_card, owner)
+    assert not _hitl_record_visible(server, personal_card, other)
+
+    # Cards without a resolvable turn keep the legacy behaviour (team rooms).
+    unclassified = NS(thread_id="thr_hitl", user_id=owner, turn_id="")
+    assert _hitl_record_visible(server, unclassified, other)
+
+    # The coordinator payload helper honours the same predicate.
+    from octop.infra.gateway.hitl.coordinator import pending_hitl_payload
+    from octop.infra.gateway.hitl.store import HitlPendingRecord, HitlPendingStore
+
+    store = HitlPendingStore()
+    store._records["p1"] = HitlPendingRecord(
+        pending_id="p1",
+        thread_id="thr_hitl",
+        agent_id="project",
+        user_id=owner,
+        session_key="sk",
+        channel_type="dashboard",
+        action_requests=[{"name": "execute", "arguments": {}}],
+        review_configs=None,
+        created_at=time.time(),
+        turn_id="t_personal",
+    )
+    assert (
+        pending_hitl_payload(
+            store,
+            thread_id="thr_hitl",
+            agent_id="project",
+            user_id=None,
+            visible=lambda record: _hitl_record_visible(server, record, other),
+        )
+        is None
+    )
+    payload = pending_hitl_payload(
+        store,
+        thread_id="thr_hitl",
+        agent_id="project",
+        user_id=None,
+        visible=lambda record: _hitl_record_visible(server, record, owner),
+    )
+    assert payload is not None and payload["pending_id"] == "p1"

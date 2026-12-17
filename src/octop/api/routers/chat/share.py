@@ -442,7 +442,12 @@ async def get_public_share(
     access: Any = None
     view_filter: ThreadViewFilter
     if stored_scope == "personal":
-        view_filter = ThreadViewFilter(ledger=_ledger_for(server), access=None, public=True)
+        # The body must use the same authoritative turn ledger as the title
+        # branch: without the thread id, get_scopes("") stays empty and
+        # personal-layer turns would leak to anonymous viewers.
+        view_filter = ThreadViewFilter(
+            ledger=_ledger_for(server), access=None, public=True, thread_id=share.thread_id
+        )
     else:
         if viewer is None:
             raise OctopError(ErrorCode.MISSING_CREDENTIALS, "login required")

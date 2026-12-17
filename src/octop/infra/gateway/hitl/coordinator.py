@@ -71,6 +71,7 @@ class HitlStreamContext:
     user_id: int
     session_key: str
     channel_type: str
+    turn_id: str = ""
 
 
 @dataclass
@@ -230,12 +231,16 @@ def pending_hitl_payload(
     thread_id: str,
     agent_id: str,
     user_id: int | None,
+    visible: Callable[[HitlPendingRecord], bool] | None = None,
 ) -> dict[str, Any] | None:
     record = store.resolve_pending_for_thread(
         thread_id,
         agent_id=agent_id,
         user_id=user_id,
     )
+    if record is not None and visible is not None and not visible(record):
+        # Personal-layer pause cards stay invisible to non-acting viewers.
+        return None
     if record is None:
         return None
     return {
@@ -386,6 +391,7 @@ class HitlChannelCoordinator:
             review_configs=parse_review_configs(raw_request),
             resume_agent_id=resume_agent_id,
             resume_thread_id=resume_thread_id,
+            turn_id=ctx.turn_id,
         )
 
     @staticmethod

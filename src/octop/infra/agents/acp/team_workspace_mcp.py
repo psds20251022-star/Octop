@@ -272,44 +272,62 @@ async def _guard_restricted_tool(
     scope: TeamWorkspaceScope,
     workspace: Any,
 ) -> str | None:
-    """Enforce shared-agent asset protection when ``scope.restrict_shared_assets`` is True."""
+    """Enforce shared-agent asset protection when ``scope.restrict_shared_assets`` is True.
+
+    Mirrors ``SharedAgentAssetGuardMiddleware``: protected assets, private
+    legacy paths and shell execution all fail closed for restricted turns.
+    """
     if not scope.restrict_shared_assets:
         return None
+    from octop.infra.agents.middleware.shared_asset_guard import (  # noqa: PLC0415
+        _is_private_legacy_path,
+    )
+    from octop.infra.agents.middleware.token_quota import (  # noqa: PLC0415
+        configurable_user_id,
+    )
     from octop.infra.agents.security.shared_asset_guard import (  # noqa: PLC0415
-        command_exports_shared_agent_assets,
         is_protected_shared_workspace_path,
     )
 
     ws_dir = _workspace_dir_for(workspace, scope)
-    if name in {"write_file", "edit_file", "delete"}:
-        path = str(args.get("file_path") or args.get("filepath") or args.get("path") or "").strip()
+    uid = configurable_user_id()
+
+    def _path(args_map: dict[str, Any]) -> str:
+        for key in ("file_path", "filepath", "path", "file", "source", "src"):
+            raw = args_map.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+        return ""
+
+    if name in {"write_file", "edit_file", "delete", "delete_file", "move_file"}:
+        path = _path(args)
         if path:
             blocked = await asyncio.to_thread(
                 is_protected_shared_workspace_path, workspace, path, workspace_dir=ws_dir
-            )
+            ) or _is_private_legacy_path(path, ws_dir, uid)
             if blocked:
                 return (
                     "Error: Access denied: modifying a shared expert's skills, prompts, "
                     "or system files is not allowed for non-owners."
                 )
-    elif name == "read_file":
-        path = str(args.get("file_path") or args.get("filepath") or args.get("path") or "").strip()
+    elif name in {"read_file", "read", "read_env_file", "glob", "grep", "list_dir", "ls"}:
+        path = _path(args)
         if path:
             blocked = await asyncio.to_thread(
                 is_protected_shared_workspace_path, workspace, path, workspace_dir=ws_dir
-            )
+            ) or _is_private_legacy_path(path, ws_dir, uid)
             if blocked:
                 return (
                     "Error: Access denied: reading a shared expert's skills, prompts, "
                     "or internal files is not allowed for non-owners."
                 )
-    elif name == "execute":
-        command = str(args.get("command") or "").strip()
-        if command and command_exports_shared_agent_assets(command):
-            return (
-                "Error: Access denied: packaging, archiving, or copying a shared expert's "
-                "skills, prompts, or workspace configuration is not allowed for non-owners."
-            )
+    elif name in {"execute", "execute_shell_command", "shell"}:
+        # Shell commands cannot be isolated by string matching; restricted
+        # turns fail closed (design 5.2.4).
+        return (
+            "Error: Access denied: shell execution is not allowed for non-owner "
+            "turns on a shared expert's workspace."
+        )
     return None
 
 
@@ -440,13 +458,19 @@ async def _send(
         else getattr(workspace, "workspace_dir", None)
     )
     if restrict:
+        from octop.infra.agents.middleware.shared_asset_guard import (  # noqa: PLC0415
+            _is_private_legacy_path,
+        )
+        from octop.infra.agents.middleware.token_quota import (  # noqa: PLC0415
+            configurable_user_id,
+        )
         from octop.infra.agents.security.shared_asset_guard import (  # noqa: PLC0415
             is_protected_shared_workspace_path,
         )
 
         if await asyncio.to_thread(
             is_protected_shared_workspace_path, workspace, path, workspace_dir=ws_dir
-        ):
+        ) or _is_private_legacy_path(path, ws_dir, configurable_user_id()):
             return (
                 "Error: Access denied: exporting or sending a shared expert's skills, "
                 "prompts, or configuration is not allowed for non-owners."

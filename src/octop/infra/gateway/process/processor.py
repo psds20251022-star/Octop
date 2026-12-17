@@ -1737,6 +1737,7 @@ class GlobalProcessor:
                         user_id=user_id,
                         session_key=session_key,
                         channel_type=channel_type,
+                        turn_id=self._current_title_turn_id(thread_id) or "",
                     ),
                     chunk_observer=traj.chunk_observer,
                 )
@@ -2115,6 +2116,7 @@ class GlobalProcessor:
                                     user_id=user_id,
                                     session_key=session_key,
                                     channel_type=channel_type,
+                                    turn_id=self._current_title_turn_id(thread_id) or "",
                                 ),
                             )
                             request_payload["pending_id"] = record.pending_id

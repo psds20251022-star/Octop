@@ -288,6 +288,25 @@ def _ledger_scopes(server: Any, thread_id: str) -> dict[str, str]:
     return scopes if isinstance(scopes, dict) else {}
 
 
+def _hitl_record_visible(server: Any, record: Any, viewer_id: int | None) -> bool:
+    """Personal/mixed pause cards are visible only to the acting user."""
+    if record is None:
+        return True
+    if viewer_id is not None and int(getattr(record, "user_id", 0) or 0) == int(viewer_id):
+        return True
+    turn_id = str(getattr(record, "turn_id", "") or "")
+    if not turn_id:
+        return True
+    ledger = _ledger_for(server)
+    if ledger is None:
+        return True
+    try:
+        scope = str(ledger.get_scopes(getattr(record, "thread_id", "")).get(turn_id, "") or "")
+    except Exception:
+        return True
+    return scope not in {"personal", "mixed"}
+
+
 def _view_filter(server: Any, access: Any, *, public: bool = False) -> ThreadViewFilter:
     return ThreadViewFilter(ledger=_ledger_for(server), access=access, public=public)
 
@@ -694,6 +713,7 @@ async def get_thread_history(
         thread_id=thread_id,
         agent_id=agent_id,
         user_id=None if row.contributed else effective_uid,
+        visible=lambda record: _hitl_record_visible(server, record, effective_uid),
     )
     workspace_dir = _agent_facing_workspace_dir(server, agent_id)
     return {

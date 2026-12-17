@@ -97,12 +97,16 @@ class ThreadViewFilter:
         ledger: Any,
         access: Any,
         public: bool = False,
+        thread_id: str | None = None,
     ) -> None:
         self._ledger = ledger
         self._access = access
         self._public = public
         self.thread_id = str(
-            _field(access, "thread_id", None) or _field(access, "_thread_id", None) or ""
+            thread_id
+            or _field(access, "thread_id", None)
+            or _field(access, "_thread_id", None)
+            or ""
         )
         self._scopes: dict[str, str] = {}
         if ledger is not None and hasattr(ledger, "get_scopes"):

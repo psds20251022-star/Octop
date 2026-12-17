@@ -83,6 +83,9 @@ class HitlPendingRecord:
     # Resume still targets the member agent and ``room~member`` thread.
     resume_agent_id: str | None = None
     resume_thread_id: str | None = None
+    # In-memory only: trajectory turn id of the paused turn, used to keep
+    # personal-layer turns invisible (and unresumable) for other members.
+    turn_id: str = ""
 
 
 @dataclass
@@ -184,6 +187,7 @@ class HitlPendingStore:
         review_configs: list[dict[str, Any]] | None,
         resume_agent_id: str | None = None,
         resume_thread_id: str | None = None,
+        turn_id: str = "",
     ) -> HitlPendingRecord:
         self._gc()
         # A new pause replaces only the same slot. Two team members share the
@@ -229,6 +233,7 @@ class HitlPendingStore:
             created_at=time.time(),
             resume_agent_id=resume_agent_id,
             resume_thread_id=resume_thread_id,
+            turn_id=turn_id,
         )
         self._records[pending_id] = record
         return record

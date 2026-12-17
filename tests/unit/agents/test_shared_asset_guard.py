@@ -577,3 +577,133 @@ async def test_middleware_blocks_non_owner_shell_and_private_reads(
         res = await mw.awrap_tool_call(_req(name, args), _ok_handler)
         assert isinstance(res, ToolMessage) and res.status == "error", f"should block {name} {args}"
     assert called == []
+
+
+@pytest.mark.asyncio
+async def test_middleware_blocks_non_owner_writes_and_env_reads(tmp_path: Path) -> None:
+    (tmp_path / "scopes" / "users" / "99").mkdir(parents=True)
+    (tmp_path / "scopes" / "users" / "99" / "priv.md").write_text("x", encoding="utf-8")
+    (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
+    (tmp_path / "inbound").mkdir()
+    (tmp_path / "inbound" / "victim.png").write_bytes(b"png")
+
+    mw = SharedAgentAssetGuardMiddleware(
+        owner_user_id=10,
+        user_repo=_FakeUserRepo({10: "user", 20: "user"}),
+        workspace=_FakeWorkspace(tmp_path),
+    )
+    monkeypatch_target = "octop.infra.agents.middleware.shared_asset_guard.configurable_user_id"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(monkeypatch_target, lambda: 20)
+        called: list[str] = []
+
+        async def _ok_handler(req: Any) -> ToolMessage:
+            called.append(req.tool_call["name"])
+            return ToolMessage(content="ok", tool_call_id=req.tool_call["id"])
+
+        def _req(name: str, args: dict[str, Any]) -> Any:
+            return SimpleNamespace(tool_call={"id": "tc-1", "name": name, "args": args})
+
+        for name, args in (
+            ("write_file", {"file_path": "scopes/users/99/priv.md", "content": "x"}),
+            ("delete", {"filepath": "scopes/users/99/priv.md"}),
+            ("move_file", {"source": "inbound/victim.png", "destination": "outbound/stolen.png"}),
+            ("read_env_file", {"file": ".env"}),
+            ("read_file", {"file_path": ".env"}),
+        ):
+            res = await mw.awrap_tool_call(_req(name, args), _ok_handler)
+            assert isinstance(res, ToolMessage) and res.status == "error", (
+                f"should block {name} {args}"
+            )
+        assert called == []
+
+
+@pytest.mark.asyncio
+async def test_middleware_normalizes_prefixed_tool_names(tmp_path: Path) -> None:
+    mw = SharedAgentAssetGuardMiddleware(
+        owner_user_id=10,
+        user_repo=_FakeUserRepo({10: "user", 20: "user"}),
+        workspace=_FakeWorkspace(tmp_path),
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            "octop.infra.agents.middleware.shared_asset_guard.configurable_user_id",
+            lambda: 20,
+        )
+
+        async def _ok_handler(req: Any) -> ToolMessage:
+            return ToolMessage(content="ok", tool_call_id=req.tool_call["id"])
+
+        def _req(name: str, args: dict[str, Any]) -> Any:
+            return SimpleNamespace(tool_call={"id": "tc-1", "name": name, "args": args})
+
+        for name in (
+            "mcp__octop-files__read_file",
+            "subagent/read_file",
+            "mcp__octop-files__execute",
+            "mcp__octop-files__write_file",
+        ):
+            args: dict[str, Any] = {"file_path": "notes/secret.txt"}
+            if "execute" in name:
+                args = {"command": "cat notes/secret.txt"}
+            if "write_file" in name:
+                args = {"file_path": "notes/secret.txt", "content": "x"}
+            res = await mw.awrap_tool_call(_req(name, args), _ok_handler)
+            assert isinstance(res, ToolMessage) and res.status == "error", f"should block {name}"
+
+
+@pytest.mark.asyncio
+async def test_team_workspace_mcp_blocks_private_paths_and_shell_for_restricted_turns(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "inbound").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "inbound" / "x.txt").write_text("victim", encoding="utf-8")
+    (tmp_path / "notes").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "notes" / "secret.txt").write_text("s", encoding="utf-8")
+    (tmp_path / "outbound").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "outbound" / "deliverable.md").write_text("public", encoding="utf-8")
+
+    ws = _FakeWorkspace(tmp_path)
+    restricted_scope = TeamWorkspaceScope(
+        host_agent_id="host1",
+        directory=str(tmp_path),
+        execute=True,
+        deliver=True,
+        restrict_shared_assets=True,
+    )
+    for tool_name, arguments in (
+        ("read_file", {"file_path": "inbound/x.txt"}),
+        ("read_file", {"file_path": "notes/secret.txt"}),
+        ("ls", {"path": "scopes/threads/thr_other"}),
+        ("glob", {"path": ".octop/file_checkpoints"}),
+        ("grep", {"path": "notes/secret.txt", "pattern": "s"}),
+        ("read_env_file", {"file": ".env"}),
+        ("execute", {"command": "cat notes/secret.txt"}),
+        ("write_file", {"file_path": "inbound/x.txt", "content": "hijack"}),
+    ):
+        resp = await handle_team_workspace_mcp(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": arguments},
+            },
+            scope=restricted_scope,
+            workspace=ws,
+            backend=object(),
+        )
+        assert resp["result"]["isError"] is True, f"expected blocked: {tool_name} {arguments}"
+
+    # Plain deliverables stay readable for restricted turns.
+    ok_resp = await handle_team_workspace_mcp(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "read_file", "arguments": {"file_path": "outbound/deliverable.md"}},
+        },
+        scope=restricted_scope,
+        workspace=ws,
+        backend=object(),
+    )
+    assert ok_resp["result"]["isError"] is not True

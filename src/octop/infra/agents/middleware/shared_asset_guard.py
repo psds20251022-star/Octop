@@ -23,9 +23,38 @@ logger = logging.getLogger(__name__)
 
 _SEND_FILE_TOOLS = frozenset({"send_file_to_user", "send_file"})
 _EXEC_TOOLS = frozenset({"execute", "execute_shell_command", "shell"})
-_WRITE_TOOLS = frozenset({"write_file", "edit_file", "delete_file", "delete", "move_file"})
-_READ_TOOLS = frozenset({"read_file", "read", "glob", "grep", "list_dir", "ls"})
-_PATH_ARG_KEYS = ("file_path", "filepath", "path", "source", "src", "target", "destination")
+_WRITE_TOOLS = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "delete_file",
+        "delete",
+        "move_file",
+        "write_env_file",
+        "append_file",
+    }
+)
+_READ_TOOLS = frozenset(
+    {
+        "read_file",
+        "read",
+        "glob",
+        "grep",
+        "list_dir",
+        "ls",
+        "read_env_file",
+    }
+)
+_PATH_ARG_KEYS = (
+    "file_path",
+    "filepath",
+    "path",
+    "file",
+    "source",
+    "src",
+    "target",
+    "destination",
+)
 
 _BLOCK_SEND_MSG = (
     "Access denied: exporting or sending a shared expert's skills, prompts, "
@@ -39,6 +68,15 @@ _BLOCK_WRITE_MSG = (
     "Access denied: modifying a shared expert's skills, prompts, or system "
     "files is not allowed for non-owners."
 )
+
+
+def _normalize_tool_name(name: str) -> str:
+    """Strip MCP-server (``mcp__server__tool``) and subagent (``a/b``) prefixes."""
+    text = name.strip()
+    if "__" in text:
+        text = text.rsplit("__", 1)[-1]
+    slash = text.rfind("/")
+    return text[slash + 1 :] if slash >= 0 else text
 
 
 def _extract_path_arg(params: dict[str, Any]) -> str:
@@ -162,6 +200,8 @@ class SharedAgentAssetGuardMiddleware(AgentMiddleware[Any, Any]):
                     self._workspace, target, workspace_dir=ws_dir
                 ):
                     return _BLOCK_WRITE_MSG
+                if _is_private_legacy_path(target, ws_dir, uid):
+                    return _BLOCK_WRITE_MSG
             return None
         return None
 
@@ -197,7 +237,9 @@ class SharedAgentAssetGuardMiddleware(AgentMiddleware[Any, Any]):
         if not self._is_restricted_turn():
             return handler(request)
         tool_call = request.tool_call
-        tool_name = str(tool_call.get("name") or "")
+        # Harness prefixes tool names (MCP servers, subagents); normalize so
+        # prefixed forms cannot bypass the tool-set branches below.
+        tool_name = _normalize_tool_name(str(tool_call.get("name") or ""))
         params = tool_call.get("args") or {}
         if not isinstance(params, dict):
             params = {}
@@ -219,7 +261,7 @@ class SharedAgentAssetGuardMiddleware(AgentMiddleware[Any, Any]):
         if not self._is_restricted_turn():
             return await handler(request)
         tool_call = request.tool_call
-        tool_name = str(tool_call.get("name") or "")
+        tool_name = _normalize_tool_name(str(tool_call.get("name") or ""))
         params = tool_call.get("args") or {}
         if not isinstance(params, dict):
             params = {}
