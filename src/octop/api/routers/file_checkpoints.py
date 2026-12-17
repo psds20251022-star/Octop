@@ -39,6 +39,34 @@ def _places(server: Any, agent_id: str) -> tuple[Any, Any]:
     return workspace, legacy
 
 
+async def _checkpoint_workspace(
+    server: Any,
+    agent_id: str,
+    thread_id: str,
+    *,
+    user: Any,
+    as_user: int | None,
+) -> Any:
+    """Checkpoints are author-managed; legacy rows without a thread row keep
+    the historical owner-only check so pre-thread data stays accessible."""
+    row = None
+    try:
+        registry = server.app_runtime.gateway.thread_registry
+        row = registry.get_thread(thread_id)
+    except Exception:
+        row = None
+    if row is not None and getattr(row, "agent_id", None) == agent_id:
+        from octop.api.routers.chat.history import _require_thread  # noqa: PLC0415
+
+        _require_thread(server, agent_id, thread_id, user, as_user, write=True)
+        return await require_agent_workspace(
+            agent_id, user=user, server=server, as_user=as_user, owner_only=False
+        )
+    return await require_agent_workspace(
+        agent_id, user=user, server=server, as_user=as_user, owner_only=True
+    )
+
+
 def _turn_state(workspace: Any, thread_id: str, message_id: str, legacy: Any) -> dict[str, Any]:
     return load_turn_state(workspace, thread_id, message_id, legacy_root=legacy)
 
@@ -123,9 +151,7 @@ async def latest_turn_message(
     Live dashboard turns use a client-side message id, so the change card
     resolves the harness-recorded id here until the thread is reloaded.
     """
-    await require_agent_workspace(
-        agent_id, user=user, server=server, as_user=as_user, owner_only=True
-    )
+    await _checkpoint_workspace(server, agent_id, thread_id, user=user, as_user=as_user)
     workspace, legacy = _places(server, agent_id)
     message_id = await asyncio.to_thread(
         latest_message_id, workspace, thread_id, legacy_root=legacy
@@ -147,9 +173,7 @@ async def turn_file_summary(
     server: Any = Depends(get_server),
 ) -> Any:
     """Authoritative per-turn stats computed from the captured checkpoints."""
-    await require_agent_workspace(
-        agent_id, user=user, server=server, as_user=as_user, owner_only=True
-    )
+    await _checkpoint_workspace(server, agent_id, thread_id, user=user, as_user=as_user)
     # JSON deserialization plus the per-file LCS are CPU-bound; keep them off
     # the event loop.
     workspace, legacy = _places(server, agent_id)
@@ -193,9 +217,7 @@ async def turn_file_diff(
     user: Any = Depends(current_user),
     server: Any = Depends(get_server),
 ) -> Any:
-    await require_agent_workspace(
-        agent_id, user=user, server=server, as_user=as_user, owner_only=True
-    )
+    await _checkpoint_workspace(server, agent_id, thread_id, user=user, as_user=as_user)
     rel = workspace_api_path(path)
     workspace_dir, legacy = _places(server, agent_id)
     state = await asyncio.to_thread(_turn_state, workspace_dir, thread_id, message_id, legacy)
@@ -247,9 +269,7 @@ async def rewind_preview(
     user: Any = Depends(current_user),
     server: Any = Depends(get_server),
 ) -> Any:
-    workspace = await require_agent_workspace(
-        agent_id, user=user, server=server, as_user=as_user, owner_only=True
-    )
+    workspace = await _checkpoint_workspace(server, agent_id, thread_id, user=user, as_user=as_user)
     workspace_dir, legacy = _places(server, agent_id)
     state = await asyncio.to_thread(_turn_state, workspace_dir, thread_id, message_id, legacy)
     return await asyncio.to_thread(_preview_sync, workspace, state["changes"])
@@ -281,9 +301,7 @@ async def rewind_apply(
     A partially applied rewind would mix restored and still-changed files, so
     the caller must resolve or accept the unsafe files first.
     """
-    workspace = await require_agent_workspace(
-        agent_id, user=user, server=server, as_user=as_user, owner_only=True
-    )
+    workspace = await _checkpoint_workspace(server, agent_id, thread_id, user=user, as_user=as_user)
     workspace_dir, legacy = _places(server, agent_id)
     state = await asyncio.to_thread(_turn_state, workspace_dir, thread_id, message_id, legacy)
     result = await asyncio.to_thread(_rewind_sync, workspace, state["changes"])

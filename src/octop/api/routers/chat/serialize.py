@@ -481,6 +481,12 @@ def _load_projected_thread_messages(
             fallback_created_at=row.created_at,
         )
         if entry is not None:
+            turn_id = str(getattr(row, "turn_id", "") or "")
+            scope = str(getattr(row, "resource_scope", "") or "")
+            if turn_id:
+                entry["_turn_id"] = turn_id
+            if scope:
+                entry["_resource_scope"] = scope
             out.append(entry)
     if not include_tool_media:
         return out, has_more

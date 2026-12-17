@@ -7,6 +7,13 @@ from typing import TYPE_CHECKING, Any, cast
 from octop_harness.backends.workspace import BackendWorkspace
 
 from octop.api.common.agent import require_agent_owner_row, require_agent_row
+from octop.infra.access.workspace_policy import (
+    WorkspaceAccess,
+    WorkspacePolicy,
+    WorkspaceRoot,
+    WorkspaceScope,
+    resolve_workspace_access,
+)
 from octop.infra.errors import ErrorCode, OctopError
 from octop.infra.utils.read_content import coerce_read_content
 
@@ -14,12 +21,17 @@ if TYPE_CHECKING:
     from octop_harness import HarnessAgent
 
 __all__ = [
+    "WorkspaceAccess",
+    "WorkspacePolicy",
+    "WorkspaceRoot",
+    "WorkspaceScope",
     "coerce_read_content",
     "file_info_to_dict",
     "reanchor_entry_path",
     "require_agent_owner_row",
     "require_agent_row",
     "require_agent_workspace",
+    "resolve_workspace_access",
     "require_running_agent",
     "require_running_workspace",
     "workspace_api_path",

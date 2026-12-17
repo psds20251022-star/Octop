@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Any, Literal
@@ -23,6 +24,7 @@ from octop.api.common.workspace import (
     workspace_api_path,
 )
 from octop.api.deps import current_user, get_server
+from octop.infra.access.workspace_policy import WorkspacePolicy
 from octop.infra.agents.security.shared_asset_guard import (
     archive_contains_protected_shared_assets,
     is_protected_shared_workspace_path,
@@ -356,6 +358,131 @@ def _schedule_workspace_archive(server: Any, agent_id: str) -> None:
         schedule_archive(agent_id)
 
 
+def _policy_workspace_dir(server: Any, agent_id: str, ws: Any) -> Path:
+    fallback = Path(getattr(ws, "workspace_dir", "."))
+    return _effective_host_workspace(server, agent_id, fallback)
+
+
+def _policy_rel_path(io_path: str, *, workspace_dir: Path) -> str:
+    raw = str(io_path or "").strip()
+    if raw.startswith("file://"):
+        resolved = backend_workspace_path(raw)
+        if resolved is None:
+            raise OctopError(ErrorCode.FORBIDDEN, "path not allowed")
+        raw = resolved
+    raw = raw.replace("\\", "/")
+    is_abs = (
+        raw.startswith("/")
+        or raw.startswith("~")
+        or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha())
+    )
+    if not is_abs:
+        return workspace_api_path(raw)
+    try:
+        root_real = os.path.realpath(os.fspath(workspace_dir))
+        cand_real = os.path.realpath(os.path.expanduser(raw))
+    except OSError:
+        raise OctopError(ErrorCode.FORBIDDEN, "path not allowed") from None
+    if cand_real == root_real:
+        return ""
+    if cand_real.startswith(root_real + os.sep):
+        return cand_real[len(root_real) + 1 :].replace(os.sep, "/")
+    raise OctopError(ErrorCode.FORBIDDEN, "path not allowed")
+
+
+def _enforce_workspace_policy(
+    server: Any,
+    *,
+    agent_id: str,
+    user: Any,
+    as_user: int | None,
+    io_path: str,
+    ws: Any,
+    mode: Literal["read", "write"],
+    thread_id: str | None = None,
+) -> Any:
+    workspace_dir = _policy_workspace_dir(server, agent_id, ws)
+    rel = _policy_rel_path(io_path, workspace_dir=workspace_dir)
+    policy = WorkspacePolicy(server=server)
+    access = policy.resolve_path(
+        agent_id=agent_id,
+        user=user,
+        as_user=as_user,
+        rel_path=rel,
+        thread_id=thread_id,
+        workspace_dir=workspace_dir,
+    )
+    policy.assert_file(access, mode=mode)
+    return access
+
+
+def _register_workspace_file(
+    server: Any,
+    *,
+    agent_id: str,
+    access: Any,
+    rel: str,
+    user: Any,
+    as_user: int | None,
+    kind: str,
+) -> None:
+    services = getattr(server, "services", None)
+    repos = getattr(services, "repos", None) if services is not None else None
+    repo = getattr(repos, "workspace_object_repo", None) if repos is not None else None
+    if repo is None or not rel:
+        return
+    try:
+        scope = str(getattr(access, "scope", "agent"))
+        effective_id = int(getattr(access, "effective_user_id", 0) or 0)
+        owner_id = getattr(access, "owner_user_id", None)
+        if scope in {"user", "thread"}:
+            owner_id = effective_id
+        elif scope == "agent":
+            owner_id = getattr(access, "agent_owner_id", None)
+        repo.register(
+            agent_id=agent_id,
+            rel_path=rel,
+            scope=scope,
+            kind=kind,
+            owner_user_id=owner_id if isinstance(owner_id, int) else None,
+            thread_id=getattr(access, "thread_id", None),
+        )
+    except Exception:
+        logger.debug("workspace object registration failed", exc_info=True)
+
+
+def _filter_visible_workspace_rows(
+    server: Any,
+    *,
+    agent_id: str,
+    user: Any,
+    as_user: int | None,
+    ws: Any,
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    policy = WorkspacePolicy(server=server)
+    workspace_dir = _policy_workspace_dir(server, agent_id, ws)
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        raw_path = str(row.get("path") or "")
+        if not raw_path:
+            continue
+        try:
+            rel = _policy_rel_path(raw_path, workspace_dir=workspace_dir)
+            access = policy.resolve_path(
+                agent_id=agent_id,
+                user=user,
+                as_user=as_user,
+                rel_path=rel,
+                workspace_dir=workspace_dir,
+            )
+            policy.assert_file(access, mode="read")
+        except OctopError:
+            continue
+        kept.append(row)
+    return kept
+
+
 router = APIRouter()
 
 
@@ -364,16 +491,59 @@ async def list_tree(
     agent_id: str,
     path: str = "/",
     from_workspace: bool = Query(default=False, description=_FROM_WORKSPACE_DESC),
+    thread_id: str | None = Query(default=None),
     as_user: int | None = None,
     user: Any = Depends(current_user),
     server: Any = Depends(get_server),
 ) -> list[dict[str, Any]]:
     """Single-level directory listing under ``path`` (agent must be running)."""
     ws = await require_running_workspace(
-        agent_id, user=user, as_user=as_user, server=server, owner_only=True
+        agent_id, user=user, as_user=as_user, server=server, owner_only=False
     )
     io_path = _workspace_io_path(path, from_workspace=from_workspace)
     _guard_workspace_target(io_path, server=server, agent_id=agent_id, ws=ws)
+    try:
+        _enforce_workspace_policy(
+            server,
+            agent_id=agent_id,
+            user=user,
+            as_user=as_user,
+            io_path=io_path,
+            ws=ws,
+            mode="read",
+            thread_id=thread_id,
+        )
+    except OctopError:
+        # Non-owners may list the ancestors of their visible roots (e.g.
+        # ``/`` and ``/scopes``) with private entries filtered out.
+        rel_hint = workspace_api_path(str(io_path)).strip("/")
+        visible = WorkspacePolicy(server=server).visible_roots(
+            agent_id=agent_id, user=user, as_user=as_user
+        )
+        visible_paths = [r.path.strip("/") for r in visible if r.path.strip("/")]
+        is_ancestor = rel_hint in ("", ".") or any(
+            p == rel_hint or p.startswith(rel_hint + "/") for p in visible_paths
+        )
+        if not is_ancestor:
+            raise
+        result = await ws.als(io_path)
+        if result is None:
+            return []
+        entries = getattr(result, "entries", None) or []
+        rows = []
+        for f in entries:
+            row = file_info_to_dict(f)
+            if not is_host_absolute_path(io_path):
+                row["path"] = reanchor_entry_path(str(row.get("path") or ""), parent=io_path)
+            entry_path = str(row.get("path") or "").strip("/")
+            if not entry_path:
+                continue
+            if any(
+                p == entry_path or p.startswith(entry_path + "/") or entry_path.startswith(p + "/")
+                for p in visible_paths
+            ):
+                rows.append(row)
+        return dedupe_tree_rows(rows, parent=io_path)
     result = await ws.als(io_path)
     if result is None:
         raise OctopError(ErrorCode.NOT_FOUND, f"cannot list {path!r}")
@@ -408,6 +578,7 @@ async def read_file(
     agent_id: str,
     path: str,
     from_workspace: bool = Query(default=False, description=_FROM_WORKSPACE_DESC),
+    thread_id: str | None = Query(default=None),
     as_user: int | None = None,
     user: Any = Depends(current_user),
     server: Any = Depends(get_server),
@@ -417,6 +588,16 @@ async def read_file(
     io_path = _workspace_io_path(path, from_workspace=from_workspace)
     _guard_workspace_target(io_path, server=server, agent_id=agent_id, ws=ws)
     _guard_shared_asset_read(io_path, agent_id=agent_id, user=user, server=server, workspace=ws)
+    _enforce_workspace_policy(
+        server,
+        agent_id=agent_id,
+        user=user,
+        as_user=as_user,
+        io_path=io_path,
+        ws=ws,
+        mode="read",
+        thread_id=thread_id,
+    )
     content = await ws.aread_text(io_path)
     if content is None:
         raise OctopError(ErrorCode.NOT_FOUND, f"cannot read {path!r}")
@@ -645,6 +826,7 @@ async def download_file(
     agent_id: str,
     path: str,
     from_workspace: bool = Query(default=False, description=_FROM_WORKSPACE_DESC),
+    thread_id: str | None = Query(default=None),
     as_user: int | None = None,
     user: Any = Depends(current_user),
     server: Any = Depends(get_server),
@@ -661,6 +843,16 @@ async def download_file(
     io_path = _workspace_io_path(path, from_workspace=from_workspace)
     _guard_workspace_target(io_path, server=server, agent_id=agent_id, ws=ws)
     _guard_shared_asset_read(io_path, agent_id=agent_id, user=user, server=server, workspace=ws)
+    _enforce_workspace_policy(
+        server,
+        agent_id=agent_id,
+        user=user,
+        as_user=as_user,
+        io_path=io_path,
+        ws=ws,
+        mode="read",
+        thread_id=thread_id,
+    )
 
     try:
         file_blob = await ws.adownload_bytes(io_path)
@@ -689,6 +881,7 @@ async def read_doc(
     agent_id: str,
     path: str,
     from_workspace: bool = Query(default=False, description=_FROM_WORKSPACE_DESC),
+    thread_id: str | None = Query(default=None),
     as_user: int | None = None,
     user: Any = Depends(current_user),
     server: Any = Depends(get_server),
@@ -699,6 +892,16 @@ async def read_doc(
     io_path = _workspace_io_path(path, from_workspace=from_workspace)
     _guard_workspace_target(io_path, server=server, agent_id=agent_id, ws=ws)
     _guard_shared_asset_read(io_path, agent_id=agent_id, user=user, server=server, workspace=ws)
+    _enforce_workspace_policy(
+        server,
+        agent_id=agent_id,
+        user=user,
+        as_user=as_user,
+        io_path=io_path,
+        ws=ws,
+        mode="read",
+        thread_id=thread_id,
+    )
     try:
         blob = await ws.adownload_bytes(io_path)
     except PermissionError as exc:
@@ -757,6 +960,7 @@ async def preview_media(
     agent_id: str,
     source: str = Query(..., description="``file://`` URL or workspace-relative path"),
     mime_type: str | None = Query(default=None, alias="mime_type"),
+    thread_id: str | None = Query(default=None),
     as_user: int | None = None,
     user: Any = Depends(current_user),
     server: Any = Depends(get_server),
@@ -769,6 +973,20 @@ async def preview_media(
     _guard_shared_asset_read(
         source, agent_id=effective_agent, user=user, server=server, workspace=ws
     )
+    workspace_dir = _policy_workspace_dir(server, effective_agent, ws)
+    preview_rel = _policy_rel_path(
+        backend_workspace_path(source) or source, workspace_dir=workspace_dir
+    )
+    policy = WorkspacePolicy(server=server)
+    access = policy.resolve_path(
+        agent_id=effective_agent,
+        user=user,
+        as_user=as_user,
+        rel_path=preview_rel,
+        thread_id=thread_id,
+        workspace_dir=workspace_dir,
+    )
+    policy.assert_file(access, mode="read")
     payload = await resolve_preview_payload(
         source=source,
         workspace=ws,
@@ -816,11 +1034,27 @@ async def mention_index(
     server: Any = Depends(get_server),
 ) -> MentionIndexBody:
     ws = await require_running_workspace(
-        agent_id, user=user, as_user=as_user, server=server, owner_only=True
+        agent_id, user=user, as_user=as_user, server=server, owner_only=False
     )
     _guard_workspace_root(server=server, agent_id=agent_id, ws=ws)
     paths, truncated = await collect_mention_paths(ws)
-    return MentionIndexBody(paths=paths, truncated=truncated)
+    policy = WorkspacePolicy(server=server)
+    workspace_dir = _policy_workspace_dir(server, agent_id, ws)
+    visible: list[str] = []
+    for path in paths:
+        try:
+            access = policy.resolve_path(
+                agent_id=agent_id,
+                user=user,
+                as_user=as_user,
+                rel_path=path,
+                workspace_dir=workspace_dir,
+            )
+            policy.assert_file(access, mode="read")
+        except OctopError:
+            continue
+        visible.append(path)
+    return MentionIndexBody(paths=visible, truncated=truncated)
 
 
 @router.get("/agents/{agent_id}/workspace/glob")
@@ -834,10 +1068,20 @@ async def glob_files(
     server: Any = Depends(get_server),
 ) -> list[dict[str, Any]]:
     ws = await require_running_workspace(
-        agent_id, user=user, as_user=as_user, server=server, owner_only=True
+        agent_id, user=user, as_user=as_user, server=server, owner_only=False
     )
     root = _workspace_io_path(path, from_workspace=from_workspace)
     _guard_workspace_target(root, server=server, agent_id=agent_id, ws=ws)
+    _enforce_workspace_policy(
+        server,
+        agent_id=agent_id,
+        user=user,
+        as_user=as_user,
+        io_path=root,
+        ws=ws,
+        mode="read",
+        thread_id=None,
+    )
     if pattern in ("**/*.md", "*.md") and root == ".":
         ls_result = await ws.als(".")
         if ls_result is None:
@@ -851,12 +1095,21 @@ async def glob_files(
             entry_path = str(row.get("path") or "")
             if entry_path.endswith(".md"):
                 matches.append(row)
-        return matches
+        return _filter_visible_workspace_rows(
+            server, agent_id=agent_id, user=user, as_user=as_user, ws=ws, rows=matches
+        )
     glob_result = await ws.aglob(pattern, root)
     if glob_result is None:
         raise OctopError(ErrorCode.NOT_FOUND, "glob failed")
     matches = getattr(glob_result, "matches", None) or []
-    return [file_info_to_dict(item) for item in matches]
+    return _filter_visible_workspace_rows(
+        server,
+        agent_id=agent_id,
+        user=user,
+        as_user=as_user,
+        ws=ws,
+        rows=[file_info_to_dict(item) for item in matches],
+    )
 
 
 @router.get("/agents/{agent_id}/workspace/grep")
@@ -870,15 +1123,27 @@ async def grep_files(
     server: Any = Depends(get_server),
 ) -> list[dict[str, Any]]:
     ws = await require_running_workspace(
-        agent_id, user=user, as_user=as_user, server=server, owner_only=True
+        agent_id, user=user, as_user=as_user, server=server, owner_only=False
     )
     io_path = _workspace_io_path(path, from_workspace=from_workspace)
     _guard_workspace_target(io_path, server=server, agent_id=agent_id, ws=ws)
+    _enforce_workspace_policy(
+        server,
+        agent_id=agent_id,
+        user=user,
+        as_user=as_user,
+        io_path=io_path,
+        ws=ws,
+        mode="read",
+        thread_id=None,
+    )
     result = await ws.agrep(pattern, io_path)
     if result is None:
         raise OctopError(ErrorCode.NOT_FOUND, "grep failed")
-    matches = getattr(result, "matches", None) or []
-    return [dict(m) for m in matches]
+    matches = [dict(m) for m in (getattr(result, "matches", None) or [])]
+    return _filter_visible_workspace_rows(
+        server, agent_id=agent_id, user=user, as_user=as_user, ws=ws, rows=matches
+    )
 
 
 _MAX_WORKSPACE_ARCHIVE_BYTES = 200 * 1024 * 1024

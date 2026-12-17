@@ -693,6 +693,28 @@ class OctopServer:
             trajectory_service=trajectory_service,
             bridge_manager=bridge_mgr,
         )
+
+        def _ws_thread_allowed(thread_id: str, user_id: int, _frame: dict[str, Any]) -> bool:
+            manager = self.user_manager
+            user = manager.get_by_id(user_id) if manager is not None else None
+            if user is None or self.services is None:
+                return False
+            thread = self.services.thread_repo.get(thread_id)
+            if thread is None:
+                return False
+            try:
+                from octop.infra.access.thread_access import ThreadAccessResolver  # noqa: PLC0415
+
+                access = ThreadAccessResolver.from_server(self).resolve(
+                    agent_id=thread.agent_id,
+                    thread_id=thread_id,
+                    user=user,
+                )
+                return bool(access.can_read)
+            except Exception:
+                return False
+
+        gateway.ws_hub.set_access_checker(_ws_thread_allowed)
         from octop.infra.knowledge.gate import (  # noqa: PLC0415
             warn_if_local_embedding_deps_missing,
         )

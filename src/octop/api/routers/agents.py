@@ -67,6 +67,7 @@ class AgentCreateBody(AgentRuntimeFields):
     skill_package_ids: list[str] | None = None
     knowledge_base_ids: list[str] | None = None
     mcp_servers: list[str] | None = None
+    kind: str = "expert"
 
 
 class AgentPatchBody(AgentRuntimeFields):
@@ -404,6 +405,7 @@ async def create_agent(
         welcome_message=body.welcome_message,
         knowledge_base_ids=knowledge_ids,
         mcp_servers=mcp_servers,
+        kind=body.kind if body.kind in {"expert", "project"} else "expert",
     )
     if body.visibility is not None:
         GroupAccess(server.services.repos).validate_visibility(body.visibility, body.group_ids)
@@ -559,6 +561,14 @@ async def delete_agent(
         raise OctopError(ErrorCode.AGENT_NOT_FOUND, f"agent {agent_id!r} not found")
     _assert_agent_owner(row, user)
     await server.app_runtime.agent_registry.delete(agent_id)
+    from octop.infra.access.events import AccessInvalidation, emit  # noqa: PLC0415
+
+    emit(
+        AccessInvalidation(
+            kind="project" if getattr(row, "kind", None) == "project" else "agent",
+            agent_id=agent_id,
+        )
+    )
 
 
 @router.post("/{agent_id}/avatar", status_code=201, summary="Upload expert avatar")

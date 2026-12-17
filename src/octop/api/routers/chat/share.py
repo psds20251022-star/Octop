@@ -10,17 +10,27 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
-from octop.api.deps import current_user, get_server
-from octop.api.routers.chat.history import _agent_is_busy, _attach_message_authors, _require_thread
+from octop.api.deps import current_user, extract_raw_token, get_server, resolve_user_from_token
+from octop.api.routers.chat.history import (
+    _agent_is_busy,
+    _attach_message_authors,
+    _ledger_for,
+    _redacted_title,
+    _require_thread,
+    _view_filter,
+)
 from octop.api.routers.chat.serialize import (
     _OFFLOAD_PLACEHOLDER_RE,
     _backfill_thread_projection,
     _load_projected_thread_messages,
 )
+from octop.infra.access.thread_access import ThreadAccessResolver, ThreadAudience
 from octop.infra.errors import ErrorCode, OctopError
+from octop.infra.history.visibility import ThreadViewFilter
+from octop.infra.security.redact import redact_secrets
 from octop.infra.utils.llm_text import strip_thinking
 
 router = APIRouter()
@@ -213,12 +223,64 @@ def public_conversation_messages(
     return out
 
 
-def _share_status(row: Any) -> dict[str, Any]:
+def _audience_for_thread(server: Any, agent_id: str, thread: Any) -> ThreadAudience:
+    agent_row = None
+    services = getattr(server, "services", None)
+    getter = getattr(getattr(services, "agent_repo", None), "get", None)
+    if callable(getter):
+        try:
+            agent_row = getter(agent_id)
+        except Exception:
+            agent_row = None
+    if agent_row is None:
+        registry = getattr(getattr(server, "app_runtime", None), "agent_registry", None)
+        getter = getattr(registry, "get_row", None)
+        if callable(getter):
+            try:
+                agent_row = getter(agent_id)
+            except Exception:
+                agent_row = None
+    kind = str(getattr(agent_row, "kind", "expert") or "expert").strip().lower()
+    if kind == "project":
+        return ThreadAudience.PROJECT
+    if bool(getattr(thread, "contributed", False)):
+        return ThreadAudience.SHARED_EXPERT
+    return ThreadAudience.PERSONAL
+
+
+def _share_status(row: Any, *, scope: str | None = None) -> dict[str, Any]:
+    raw_scope = scope or getattr(row, "scope", "personal") or "personal"
+    value = str(raw_scope).strip().lower()
+    if value not in {"personal", "shared_expert", "project"}:
+        value = "personal"
     return {
         "active": True,
         "share_id": row.share_id,
         "created_at": row.created_at,
+        "scope": value,
+        "audience": value,
+        "requires_login": value != "personal",
     }
+
+
+def _optional_share_user(request: Request | None, server: Any) -> Any:
+    if request is None:
+        return None
+    raw = extract_raw_token(
+        authorization=request.headers.get("authorization"),
+        access_token=request.query_params.get("access_token"),
+    )
+    if not raw:
+        return None
+    try:
+        return resolve_user_from_token(
+            server,
+            raw,
+            method=request.method,
+            path=request.url.path,
+        )
+    except OctopError:
+        return None
 
 
 def _queue_projection(server: Any, agent_id: str, thread_id: str, user: Any) -> None:
@@ -278,7 +340,14 @@ async def get_thread_share(
     row = _require_thread(server, agent_id, thread_id, user, as_user, write=True)
     share = server.services.thread_share_repo.get_active_by_thread(row.thread_id)
     if share is None:
-        return {"active": False, "share_id": None, "created_at": None}
+        return {
+            "active": False,
+            "share_id": None,
+            "created_at": None,
+            "scope": None,
+            "audience": None,
+            "requires_login": False,
+        }
     return _share_status(share)
 
 
@@ -301,21 +370,24 @@ async def create_thread_share(
     """
     row = _require_thread(server, agent_id, thread_id, user, as_user, write=True)
     effective_uid = as_user if as_user is not None else user.id
+    scope = str(_audience_for_thread(server, row.agent_id, row))
     repo = server.services.thread_share_repo
     if body is not None and body.rotate:
         share = repo.rotate(
             thread_id=row.thread_id,
             agent_id=row.agent_id,
             created_by=effective_uid,
+            scope=scope,
         )
     else:
         share = repo.ensure(
             thread_id=row.thread_id,
             agent_id=row.agent_id,
             created_by=effective_uid,
+            scope=scope,
         )
     _queue_projection(server, row.agent_id, row.thread_id, user)
-    return _share_status(share)
+    return _share_status(share, scope=getattr(share, "scope", None) or scope)
 
 
 @router.delete(
@@ -345,9 +417,10 @@ async def revoke_thread_share(
 )
 async def get_public_share(
     share_id: str,
+    request: Request = None,  # type: ignore[assignment]
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
-    """Serve the shared dialogue. A missing or revoked token is not found."""
+    """Serve the shared dialogue. Scope and current audience are checked live."""
     if not _SHARE_ID_RE.fullmatch(share_id):
         raise OctopError(ErrorCode.NOT_FOUND, "share not found")
     share = server.services.thread_share_repo.get_active_by_token(share_id)
@@ -356,6 +429,55 @@ async def get_public_share(
     thread = server.services.thread_repo.get(share.thread_id)
     if thread is None or thread.agent_id != share.agent_id:
         raise OctopError(ErrorCode.NOT_FOUND, "share not found")
+    stored_scope = str(getattr(share, "scope", "personal") or "personal").strip().lower()
+    current_audience = _audience_for_thread(server, share.agent_id, thread)
+    if stored_scope not in {"personal", "shared_expert", "project"}:
+        raise OctopError(ErrorCode.NOT_FOUND, "share not found")
+    if stored_scope != str(current_audience):
+        # A link must never widen when a thread is contributed or an agent
+        # becomes a project: force the author to rotate it.
+        raise OctopError(ErrorCode.NOT_FOUND, "share not found")
+
+    viewer = _optional_share_user(request, server)
+    access: Any = None
+    view_filter: ThreadViewFilter
+    if stored_scope == "personal":
+        view_filter = ThreadViewFilter(ledger=_ledger_for(server), access=None, public=True)
+    else:
+        if viewer is None:
+            raise OctopError(ErrorCode.MISSING_CREDENTIALS, "login required")
+        agent_row = None
+        services = getattr(server, "services", None)
+        getter = getattr(getattr(services, "agent_repo", None), "get", None)
+        if callable(getter):
+            try:
+                agent_row = getter(share.agent_id)
+            except Exception:
+                agent_row = None
+        if agent_row is None:
+            registry = getattr(getattr(server, "app_runtime", None), "agent_registry", None)
+            getter = getattr(registry, "get_row", None)
+            if callable(getter):
+                try:
+                    agent_row = getter(share.agent_id)
+                except Exception:
+                    agent_row = None
+        if agent_row is None:
+            raise OctopError(ErrorCode.NOT_FOUND, "share not found")
+        try:
+            access = ThreadAccessResolver.from_server(server).resolve(
+                agent_id=share.agent_id,
+                thread_id=share.thread_id,
+                user=viewer,
+                agent_row=agent_row,
+                thread_row=thread,
+            )
+        except OctopError:
+            raise OctopError(ErrorCode.NOT_FOUND, "share not found") from None
+        if not getattr(access, "can_read", False):
+            raise OctopError(ErrorCode.NOT_FOUND, "share not found")
+        view_filter = _view_filter(server, access)
+
     projection = server.services.thread_message_repo.projection_status(share.thread_id)
     messages, truncated = _load_projected_thread_messages(
         server,
@@ -365,6 +487,8 @@ async def get_public_share(
         user=None,
         include_tool_media=False,
     )
+    raw_messages = messages
+    messages = view_filter.filter_messages(messages)
     _attach_message_authors(server, messages, owner_user_id=thread.user_id)
     agent_ids = {share.agent_id}
     for item in messages:
@@ -375,15 +499,49 @@ async def get_public_share(
     agent_face = faces.get(share.agent_id) or {}
     agent_name = agent_face.get("name") if isinstance(agent_face.get("name"), str) else ""
     title = thread.title.strip() if isinstance(thread.title, str) else ""
+    if access is not None:
+        title = _redacted_title(server, thread, access=access) or title
+    elif view_filter.redacted:
+        scopes = {}
+        ledger = _ledger_for(server)
+        if ledger is not None:
+            try:
+                scopes = ledger.get_scopes(share.thread_id)
+            except Exception:
+                scopes = {}
+        suspicious_message = False
+        for item in raw_messages:
+            if not isinstance(item, dict):
+                continue
+            ctx = item.get("composer_context")
+            if isinstance(ctx, dict) and any(
+                ctx.get(key) for key in ("knowledgeBaseIds", "connectors", "skills", "targetAgents")
+            ):
+                suspicious_message = True
+                break
+            if (
+                item.get("inbound_attachments")
+                or item.get("edited_files")
+                or item.get("artifact_refs")
+            ):
+                suspicious_message = True
+                break
+        if any(scope in {"personal", "mixed"} for scope in scopes.values()) or suspicious_message:
+            title = "Conversation"
+    del raw_messages
+    public_messages = public_conversation_messages(
+        messages,
+        speaker_faces=faces,
+        default_agent_id=share.agent_id,
+    )
     return {
         "title": title,
         "agent_name": agent_name,
         "timezone": _server_timezone(server),
         "ready": projection == "ready",
         "truncated": truncated,
-        "messages": public_conversation_messages(
-            messages,
-            speaker_faces=faces,
-            default_agent_id=share.agent_id,
-        ),
+        "scope": stored_scope,
+        "audience": stored_scope,
+        "requires_login": stored_scope != "personal",
+        "messages": redact_secrets(public_messages),
     }

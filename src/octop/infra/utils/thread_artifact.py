@@ -19,16 +19,25 @@ class ThreadArtifact:
 
     path: str
     agent_id: str = ""
+    scope: str = "legacy"
+    owner_user_id: int | None = None
+    turn_id: str = ""
 
     def dedupe_key(self) -> str:
         path_key = self.path.casefold() if os.name == "nt" else self.path
         return f"{self.agent_id}\0{path_key}"
 
-    def as_ref(self) -> dict[str, str]:
-        """Structured API item (always includes path; agent_id when set)."""
-        item: dict[str, str] = {"path": self.path}
+    def as_ref(self) -> dict[str, object]:
+        """Structured API item (always includes path; metadata when set)."""
+        item: dict[str, object] = {"path": self.path}
         if self.agent_id:
             item["agent_id"] = self.agent_id
+        if self.scope and self.scope != "legacy":
+            item["scope"] = self.scope
+        if self.owner_user_id is not None:
+            item["owner_user_id"] = self.owner_user_id
+        if self.turn_id:
+            item["turn_id"] = self.turn_id
         return item
 
 
@@ -37,7 +46,13 @@ def coerce_thread_artifact(item: object) -> ThreadArtifact | None:
         path = item.path.strip()
         if not path:
             return None
-        return ThreadArtifact(path=path, agent_id=(item.agent_id or "").strip())
+        return ThreadArtifact(
+            path=path,
+            agent_id=(item.agent_id or "").strip(),
+            scope=(item.scope or "legacy").strip(),
+            owner_user_id=item.owner_user_id,
+            turn_id=(item.turn_id or "").strip(),
+        )
     if isinstance(item, str):
         path = item.strip()
         return ThreadArtifact(path=path) if path else None
@@ -47,7 +62,23 @@ def coerce_thread_artifact(item: object) -> ThreadArtifact | None:
             return None
         raw_agent = item.get("agent_id")
         agent_id = raw_agent.strip() if isinstance(raw_agent, str) else ""
-        return ThreadArtifact(path=raw_path.strip(), agent_id=agent_id)
+        raw_scope = item.get("scope")
+        scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else "legacy"
+        raw_owner = item.get("owner_user_id")
+        owner = (
+            int(raw_owner)
+            if isinstance(raw_owner, int) and not isinstance(raw_owner, bool)
+            else None
+        )
+        raw_turn = item.get("turn_id")
+        turn_id = raw_turn.strip() if isinstance(raw_turn, str) else ""
+        return ThreadArtifact(
+            path=raw_path.strip(),
+            agent_id=agent_id,
+            scope=scope,
+            owner_user_id=owner,
+            turn_id=turn_id,
+        )
     return None
 
 
@@ -87,12 +118,28 @@ def parse_thread_artifacts(raw: object) -> list[ThreadArtifact]:
     return out
 
 
-def serialize_thread_artifacts(entries: Sequence[ThreadArtifact]) -> list[str | dict[str, str]]:
-    """Encode artifacts for the JSON column (strings when agent_id is empty)."""
-    payload: list[str | dict[str, str]] = []
+def serialize_thread_artifacts(
+    entries: Sequence[ThreadArtifact],
+) -> list[str | dict[str, object]]:
+    """Encode artifacts for the JSON column (strings when only path is set)."""
+    payload: list[str | dict[str, object]] = []
     for entry in entries:
-        if entry.agent_id:
-            payload.append({"path": entry.path, "agent_id": entry.agent_id})
+        if (
+            entry.agent_id
+            or entry.scope != "legacy"
+            or entry.owner_user_id is not None
+            or entry.turn_id
+        ):
+            item: dict[str, object] = {"path": entry.path}
+            if entry.agent_id:
+                item["agent_id"] = entry.agent_id
+            if entry.scope and entry.scope != "legacy":
+                item["scope"] = entry.scope
+            if entry.owner_user_id is not None:
+                item["owner_user_id"] = entry.owner_user_id
+            if entry.turn_id:
+                item["turn_id"] = entry.turn_id
+            payload.append(item)
         else:
             payload.append(entry.path)
     return payload

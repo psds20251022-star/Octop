@@ -226,6 +226,18 @@ async def create_user_group(
     return _public(server, row, member_count=0)
 
 
+def _emit_group_invalidation(
+    *, group_id: str | None = None, user_ids: list[int] | set[int] | None = None
+) -> None:
+    from octop.infra.access.events import AccessInvalidation, emit  # noqa: PLC0415
+
+    if user_ids:
+        for user_id in user_ids:
+            emit(AccessInvalidation(kind="user_group", user_id=int(user_id), resource_key=group_id))
+        return
+    emit(AccessInvalidation(kind="user_group", resource_key=group_id))
+
+
 def _prune_thread_models_for_users(server: Any, user_ids: list[int] | set[int]) -> None:
     if not user_ids:
         return
@@ -289,6 +301,7 @@ async def update_user_group(
     member_ids = server.services.repos.user_group_member_repo.user_ids_for_group(user_group_id)
     if "enabled" in fields:
         _prune_thread_models_for_users(server, member_ids)
+        _emit_group_invalidation(group_id=user_group_id, user_ids=member_ids)
     return _public(server, row, member_count=len(member_ids), member_ids=member_ids)
 
 
@@ -303,6 +316,7 @@ async def delete_user_group(
         raise OctopError(ErrorCode.NOT_FOUND, "user group not found")
     delete_profile_avatar(server.services.avatars("group"), user_group_id)
     _prune_thread_models_for_users(server, member_ids)
+    _emit_group_invalidation(group_id=user_group_id, user_ids=member_ids)
 
 
 @router.get("/{user_group_id}/members", summary="List members of a user group")
@@ -341,6 +355,10 @@ async def replace_members(
     removed_ids = previous_ids - set(user_ids)
     if removed_ids:
         _prune_thread_models_for_users(server, removed_ids)
+    _emit_group_invalidation(
+        group_id=user_group_id,
+        user_ids=previous_ids.symmetric_difference(set(user_ids)),
+    )
     return {"user_ids": user_ids}
 
 

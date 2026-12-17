@@ -256,6 +256,22 @@ approval card. A park older than 30 minutes is discarded (`park_expired`).
 | `DELETE` | `/agents/{id}/chat/sessions/{thread_id}` | owner | `204` (archives the active row) |
 | `GET`    | `/agents/{id}/chat/sessions/{thread_id}/history` | owner | paginated message history; `turn_active` tells a reconnecting client whether to re-`subscribe` over the chat WebSocket |
 
+**Multi-user visibility and share scope.** Thread lists accept personal,
+shared-expert (`contributed=true`) and project (`agents.kind="project"`)
+audiences; list items include `audience`, `can_manage`, `can_post`,
+`can_share`, and `viewer_relation`. Management (rename, pin, delete, fork,
+composer/settings, file rewind, share create/rotate/revoke) is author/admin
+only. Non-author views filter per-turn resource layers: turns using personal
+knowledge bases/connectors are replaced by a `redacted_turn` placeholder;
+legacy suspicious turns fail closed. Share links return `scope`,
+`audience`, and `requires_login`: `personal` keeps token-only read access with
+anonymous content redaction; `shared_expert` and `project` require login and
+live current audience membership (401 unauthenticated, 404 non-member/revoked/
+scope drift). Workspace attachment uploads accept optional `thread_id` and are
+bound to the uploader/thread; files under `scopes/project/` are readable by
+the current project audience, while legacy root/`inbound/` files remain
+owner-only.
+
 **Tool result blocks.** `tool_result` blocks in history (and `tool_result`
 frames on the chat WebSocket) carry the tool's return value in `output`. When a
 plugin returns a large `octop_ui` payload, the backend offloads the envelope's

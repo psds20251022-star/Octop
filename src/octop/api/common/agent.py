@@ -89,14 +89,28 @@ async def apply_agent_audience(
 
     access = GroupAccess(server.services.repos)
     registry = server.app_runtime.agent_registry
+    from octop.infra.access.events import AccessInvalidation, emit  # noqa: PLC0415
+
     if visibility is not None:
         access.validate_visibility(visibility, group_ids)
         row = await registry.set_shared(agent_id, visibility != "owner")
         access.set_visibility(RESOURCE_EXPERT, agent_id, visibility, group_ids)
+        emit(
+            AccessInvalidation(
+                kind="project" if getattr(row, "kind", None) == "project" else "agent",
+                agent_id=agent_id,
+            )
+        )
         return row
     flag = bool(shared)
     row = await registry.set_shared(agent_id, flag)
     access.set_visibility(RESOURCE_EXPERT, agent_id, "all" if flag else "owner", [])
+    emit(
+        AccessInvalidation(
+            kind="project" if getattr(row, "kind", None) == "project" else "agent",
+            agent_id=agent_id,
+        )
+    )
     return row
 
 

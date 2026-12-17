@@ -333,6 +333,9 @@ async def patch_user_role(
             action="user_role.update",
             target=updated.user_role_name,
         )
+        from octop.infra.access.events import AccessInvalidation, emit  # noqa: PLC0415
+
+        emit(AccessInvalidation(kind="role", resource_key=user_role_id))
         return _public(server, updated)
 
     permissions: list[str] | None = None
@@ -365,6 +368,9 @@ async def patch_user_role(
         action="user_role.update",
         target=updated.user_role_name,
     )
+    from octop.infra.access.events import AccessInvalidation, emit  # noqa: PLC0415
+
+    emit(AccessInvalidation(kind="role", resource_key=user_role_id))
     return _public(server, updated)
 
 
@@ -394,6 +400,9 @@ async def delete_user_role(
         action="user_role.delete",
         target=current.user_role_name,
     )
+    from octop.infra.access.events import AccessInvalidation, emit  # noqa: PLC0415
+
+    emit(AccessInvalidation(kind="role", resource_key=user_role_id))
 
 
 @router.post("/{user_role_id}/avatar", status_code=201)

@@ -40,6 +40,7 @@ from octop.infra.db.repos.thread_messages import ThreadMessageRepo
 from octop.infra.db.repos.thread_shares import ThreadShareRepo
 from octop.infra.db.repos.threads import ThreadRepo
 from octop.infra.db.repos.trajectory_events import TrajectoryEventRepo
+from octop.infra.db.repos.turn_resources import TurnResourceRepo
 from octop.infra.db.repos.usage import UsageRepo
 from octop.infra.db.repos.user_group_members import UserGroupMemberRepo
 from octop.infra.db.repos.user_groups import UserGroupRepo
@@ -49,6 +50,7 @@ from octop.infra.db.repos.user_totp import UserTotpRepo
 from octop.infra.db.repos.user_webauthn import UserWebauthnRepo
 from octop.infra.db.repos.users import UserRepo
 from octop.infra.db.repos.voice_providers import VoiceProviderRepo
+from octop.infra.db.repos.workspace_objects import WorkspaceObjectRepo
 from octop.infra.utils.paths import PathLayout
 
 
@@ -70,6 +72,8 @@ class RepoBundle:
     thread_message_repo: ThreadMessageRepo
     thread_share_repo: ThreadShareRepo
     trajectory_event_repo: TrajectoryEventRepo
+    turn_resource_repo: TurnResourceRepo
+    workspace_object_repo: WorkspaceObjectRepo
     secret_repo: SecretRepo
     audit_repo: AuditRepo
     usage_repo: UsageRepo
@@ -113,6 +117,8 @@ class RepoBundle:
             thread_message_repo=ThreadMessageRepo(db),
             thread_share_repo=ThreadShareRepo(db),
             trajectory_event_repo=TrajectoryEventRepo(db),
+            turn_resource_repo=TurnResourceRepo(db),
+            workspace_object_repo=WorkspaceObjectRepo(db),
             secret_repo=secret_repo,
             audit_repo=AuditRepo(db),
             usage_repo=UsageRepo(db),
@@ -204,6 +210,14 @@ class SharedServices:
     @property
     def trajectory_event_repo(self) -> TrajectoryEventRepo:
         return self.repos.trajectory_event_repo
+
+    @property
+    def turn_resource_repo(self) -> TurnResourceRepo:
+        return self.repos.turn_resource_repo
+
+    @property
+    def workspace_object_repo(self) -> WorkspaceObjectRepo:
+        return self.repos.workspace_object_repo
 
     @property
     def secret_repo(self) -> SecretRepo:

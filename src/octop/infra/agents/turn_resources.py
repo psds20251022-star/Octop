@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -133,3 +133,127 @@ def harness_names_for_ready(
         if isinstance(aligned, list):
             return [str(name) for name in aligned if str(name).strip()]
     return ready
+
+
+ResourceLayer = Literal["project_default", "personal"]
+ResourceKind = Literal["knowledge_base", "connector", "skill", "artifact", "attachment"]
+TurnLayer = Literal["none", "project_default", "personal", "mixed"]
+
+
+@dataclass(frozen=True)
+class ResourceSource:
+    kind: ResourceKind
+    resource_id: str
+    layer: ResourceLayer = "personal"
+
+
+@dataclass(frozen=True)
+class TurnResourcePlan:
+    layer: TurnLayer
+    sources: tuple[ResourceSource, ...] = ()
+
+    @classmethod
+    def from_sources(
+        cls, sources: list[ResourceSource] | tuple[ResourceSource, ...]
+    ) -> TurnResourcePlan:
+        items = tuple(sources)
+        layers = {item.layer for item in items}
+        if not items:
+            layer: TurnLayer = "none"
+        elif layers == {"project_default"}:
+            layer = "project_default"
+        elif layers == {"personal"}:
+            layer = "personal"
+        else:
+            layer = "mixed"
+        return cls(layer=layer, sources=items)
+
+    def as_sources_map(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for item in self.sources:
+            bucket = out.setdefault(item.kind, {"ids": [], "layers": {}})
+            if item.resource_id not in bucket["ids"]:
+                bucket["ids"].append(item.resource_id)
+            bucket["layers"][item.resource_id] = item.layer
+        return out
+
+
+class TurnResourceLedger:
+    """Persist per-turn resource source layers for later view filtering."""
+
+    def __init__(self, repo: Any | None = None, *, db: Any | None = None) -> None:
+        if repo is None and db is not None:
+            from octop.infra.db.repos.turn_resources import TurnResourceRepo  # noqa: PLC0415
+
+            repo = TurnResourceRepo(db)
+        self._repo = repo
+
+    def record_start(
+        self,
+        *,
+        thread_id: str,
+        turn_id: str,
+        actor_user_id: int,
+        plan: TurnResourcePlan | None = None,
+        layer: str | None = None,
+        sources: dict[str, Any] | None = None,
+    ) -> None:
+        if self._repo is None:
+            return
+        chosen_layer = layer or (plan.layer if plan is not None else "none")
+        payload = (
+            sources if sources is not None else (plan.as_sources_map() if plan is not None else {})
+        )
+        writer = getattr(self._repo, "record_start", None)
+        if callable(writer):
+            writer(
+                thread_id=thread_id,
+                turn_id=turn_id,
+                actor_user_id=int(actor_user_id or 0),
+                layer=chosen_layer,
+                sources=payload,
+            )
+
+    def add_source(
+        self,
+        *,
+        thread_id: str,
+        turn_id: str,
+        source: ResourceSource | dict[str, Any],
+        actor_user_id: int = 0,
+    ) -> None:
+        if self._repo is None:
+            return
+        adder = getattr(self._repo, "add_source", None)
+        if callable(adder):
+            adder(
+                thread_id=thread_id,
+                turn_id=turn_id,
+                actor_user_id=int(actor_user_id or 0),
+                source=source,
+            )
+
+    def get_plan(self, thread_id: str, turn_id: str) -> TurnResourcePlan | None:
+        if self._repo is None:
+            return None
+        getter = getattr(self._repo, "get", None)
+        row = getter(thread_id, turn_id) if callable(getter) else None
+        if row is None:
+            return None
+        return TurnResourcePlan(
+            layer=str(getattr(row, "layer", "legacy") or "legacy"),  # type: ignore[arg-type]
+            sources=(),
+        )
+
+    def get_scopes(self, thread_id: str) -> dict[str, str]:
+        if self._repo is None:
+            return {}
+        getter = getattr(self._repo, "get_scopes", None)
+        if callable(getter):
+            try:
+                result = getter(thread_id)
+            except Exception:
+                return {}
+            if isinstance(result, dict):
+                return {str(k): str(v) for k, v in result.items()}
+        return {}

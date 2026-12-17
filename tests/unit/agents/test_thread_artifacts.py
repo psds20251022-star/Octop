@@ -34,16 +34,24 @@ def _ws(tmp_path: Path) -> Path:
 
 class _FakeThreads:
     def __init__(self) -> None:
-        self.calls: list[tuple[str, list[str], str]] = []
+        self.calls: list[tuple[str, list[Any], str]] = []
+        self.raw_calls: list[tuple[str, list[Any], str]] = []
 
     def append_artifacts(
         self,
         thread_id: str,
-        paths: list[str] | tuple[str, ...],
+        artifacts: Any,
         *,
         agent_id: str = "",
     ) -> None:
-        self.calls.append((thread_id, list(paths), agent_id))
+        self.raw_calls.append((thread_id, list(artifacts), agent_id))
+        self.calls.append(
+            (
+                thread_id,
+                [a.path if isinstance(a, ThreadArtifact) else a for a in artifacts],
+                agent_id,
+            )
+        )
 
 
 def _request(name: str, args: dict[str, Any] | None = None) -> MagicMock:
@@ -383,3 +391,64 @@ def test_middleware_records_a_bridge_directory_on_the_member(tmp_path: Path) -> 
         ("room~member-a", [path], "member-a"),
         ("room", [path], "member-a"),
     ]
+
+
+def test_middleware_stamps_scope_owner_and_turn(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    store = _FakeThreads()
+    mw = ThreadArtifactsMiddleware(thread_repo=store, workspace_dir=ws, agent_id="member-a")
+    request = _request("write_file", {"path": "docs/note.md"})
+    with (
+        patch(
+            "octop.infra.agents.middleware.thread_artifacts.current_thread_id",
+            return_value="thr_1",
+        ),
+        patch(
+            "octop.infra.agents.middleware.thread_artifacts.configurable_user_id",
+            return_value=42,
+        ),
+        patch(
+            "octop.infra.agents.middleware.thread_artifacts.current_turn_id",
+            return_value="turn-9",
+        ),
+    ):
+        mw.wrap_tool_call(request, lambda _req: ToolMessage(content="ok", tool_call_id="tc1"))
+    thread_id, entries, agent_id = store.raw_calls[0]
+    assert (thread_id, agent_id) == ("thr_1", "member-a")
+    assert len(entries) == 1
+    entry = entries[0]
+    assert isinstance(entry, ThreadArtifact)
+    assert entry.scope == "thread"
+    assert entry.owner_user_id == 42
+    assert entry.turn_id == "turn-9"
+
+
+def test_append_artifacts_persists_stamped_metadata(tmp_path: Path) -> None:
+    pool = SqlitePool(tmp_path / "octop.db")
+    run_migrations(pool)
+    users = UserRepo(pool)
+    uid = users.create(username="ada", password_hash="x", role="user")
+    agents = AgentRepo(pool)
+    agents.create(agent_id="A1", user_id=uid, name="A")
+    threads = ThreadRepo(pool)
+    threads.insert(
+        thread_id="thr_a",
+        agent_id="A1",
+        user_id=uid,
+        channel_type="dashboard",
+        session_key="sk",
+    )
+    threads.append_artifacts(
+        "thr_a",
+        [ThreadArtifact(path="docs/note.md", scope="thread", owner_user_id=uid, turn_id="t1")],
+        agent_id="A1",
+    )
+    row = threads.get("thr_a")
+    assert row is not None and row.artifacts
+    entry = row.artifacts[0]
+    assert (entry.path, entry.scope, entry.owner_user_id, entry.turn_id) == (
+        "docs/note.md",
+        "thread",
+        uid,
+        "t1",
+    )

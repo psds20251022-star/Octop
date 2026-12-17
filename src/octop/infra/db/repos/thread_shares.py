@@ -21,6 +21,9 @@ def _is_unique_violation(exc: BaseException) -> bool:
     return pg_errors is not None and isinstance(exc, pg_errors.UniqueViolation)
 
 
+SHARE_SCOPES = frozenset({"personal", "shared_expert", "project"})
+
+
 @dataclass(frozen=True)
 class ThreadShareRow:
     id: int
@@ -30,10 +33,18 @@ class ThreadShareRow:
     created_by: int
     created_at: int
     revoked_at: int | None
+    scope: str = "personal"
 
     @classmethod
     def from_row(cls, row: DbRow) -> ThreadShareRow:
         revoked = row["revoked_at"]
+        try:
+            raw_scope = row["scope"]
+        except (KeyError, IndexError):
+            raw_scope = None
+        scope = str(raw_scope).strip().lower() if raw_scope else "personal"
+        if scope not in SHARE_SCOPES:
+            scope = "personal"
         return cls(
             id=int(row["id"]),
             share_id=str(row["share_id"]),
@@ -42,6 +53,7 @@ class ThreadShareRow:
             created_by=int(row["created_by"]),
             created_at=int(row["created_at"]),
             revoked_at=int(revoked) if revoked is not None else None,
+            scope=scope,
         )
 
     @property
@@ -77,11 +89,17 @@ class ThreadShareRepo:
         thread_id: str,
         agent_id: str,
         created_by: int,
+        scope: str = "personal",
     ) -> ThreadShareRow:
         existing = self.get_active_by_thread(thread_id)
         if existing is not None:
             return existing
-        return self._insert(thread_id=thread_id, agent_id=agent_id, created_by=created_by)
+        return self._insert(
+            thread_id=thread_id,
+            agent_id=agent_id,
+            created_by=created_by,
+            scope=scope,
+        )
 
     def rotate(
         self,
@@ -89,6 +107,7 @@ class ThreadShareRepo:
         thread_id: str,
         agent_id: str,
         created_by: int,
+        scope: str = "personal",
     ) -> ThreadShareRow:
         last_error: BaseException | None = None
         for _ in range(2):
@@ -97,6 +116,7 @@ class ThreadShareRepo:
                     thread_id=thread_id,
                     agent_id=agent_id,
                     created_by=created_by,
+                    scope=scope,
                 )
             except Exception as exc:
                 if not _is_unique_violation(exc):
@@ -113,14 +133,21 @@ class ThreadShareRepo:
                 (now_ts(), thread_id),
             )
 
+    @staticmethod
+    def _clean_scope(scope: object) -> str:
+        value = str(scope or "personal").strip().lower()
+        return value if value in SHARE_SCOPES else "personal"
+
     def _insert(
         self,
         *,
         thread_id: str,
         agent_id: str,
         created_by: int,
+        scope: str = "personal",
     ) -> ThreadShareRow:
         last_error: BaseException | None = None
+        clean_scope = self._clean_scope(scope)
         for _ in range(2):
             token = secrets.token_urlsafe(24)
             try:
@@ -129,6 +156,7 @@ class ThreadShareRepo:
                     thread_id=thread_id,
                     agent_id=agent_id,
                     created_by=created_by,
+                    scope=clean_scope,
                     revoke_first=False,
                 )
             except Exception as exc:
@@ -151,6 +179,7 @@ class ThreadShareRepo:
         thread_id: str,
         agent_id: str,
         created_by: int,
+        scope: str = "personal",
     ) -> ThreadShareRow:
         token = secrets.token_urlsafe(24)
         self._insert_token(
@@ -158,6 +187,7 @@ class ThreadShareRepo:
             thread_id=thread_id,
             agent_id=agent_id,
             created_by=created_by,
+            scope=self._clean_scope(scope),
             revoke_first=True,
         )
         row = self.get_active_by_token(token)
@@ -172,6 +202,7 @@ class ThreadShareRepo:
         thread_id: str,
         agent_id: str,
         created_by: int,
+        scope: str,
         revoke_first: bool,
     ) -> None:
         ts = now_ts()
@@ -184,7 +215,7 @@ class ThreadShareRepo:
                 )
             conn.execute(
                 "INSERT INTO thread_shares("
-                "share_id, thread_id, agent_id, created_by, created_at"
-                ") VALUES (?, ?, ?, ?, ?)",
-                (token, thread_id, agent_id, created_by, ts),
+                "share_id, thread_id, agent_id, created_by, created_at, scope"
+                ") VALUES (?, ?, ?, ?, ?, ?)",
+                (token, thread_id, agent_id, created_by, ts, self._clean_scope(scope)),
             )

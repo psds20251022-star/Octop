@@ -19,6 +19,7 @@ from octop_gateway.models import (
 from octop.api.common.agent import require_agent_row
 from octop.api.common.validators import validate_chat_mcp_servers, validate_chat_skills
 from octop.api.routers.chat.models import ChatTurnBody
+from octop.infra.access.thread_access import ThreadAccessResolver, ThreadAction
 from octop.infra.errors import ErrorCode, OctopError
 from octop.infra.gateway.media.attachment_hints import (
     inbound_attachments_from_parts,
@@ -65,13 +66,25 @@ async def resolve_thread_id(
     thread_registry: Any,
     thread_id: str | None,
     session_key: str | None,
+    server: Any | None = None,
+    user: Any | None = None,
+    agent_row: Any | None = None,
 ) -> tuple[str, str]:
     sk = session_key or ThreadRegistry.dashboard_key(agent_id=agent_id, user_id=user_id)
     if thread_id:
         row = thread_registry.get_thread(thread_id)
         if row is None or row.agent_id != agent_id:
             raise OctopError(ErrorCode.AGENT_NOT_FOUND, f"thread {thread_id!r} not found")
-        if not thread_visible_to(row, user_id):
+        if server is not None and user is not None and agent_row is not None:
+            access = ThreadAccessResolver.from_server(server).resolve(
+                agent_id=agent_id,
+                thread_id=thread_id,
+                user=user,
+                agent_row=agent_row,
+                thread_row=row,
+            )
+            access.require(ThreadAction.POST)
+        elif not thread_visible_to(row, user_id):
             raise OctopError(ErrorCode.FORBIDDEN, "thread not owned by user")
         await thread_registry.rebind(
             session_key=sk,
@@ -82,6 +95,17 @@ async def resolve_thread_id(
         return thread_id, sk
     bound = thread_registry.get_bound_thread_id(sk)
     if bound:
+        if server is not None and user is not None and agent_row is not None:
+            row = thread_registry.get_thread(bound)
+            if row is not None and row.agent_id == agent_id:
+                access = ThreadAccessResolver.from_server(server).resolve(
+                    agent_id=agent_id,
+                    thread_id=bound,
+                    user=user,
+                    agent_row=agent_row,
+                    thread_row=row,
+                )
+                access.require(ThreadAction.POST)
         return bound, sk
     tid = await thread_registry.get_or_create_by_key(
         session_key=sk,
@@ -303,6 +327,9 @@ async def prepare_dashboard_turn(
         thread_registry=thread_registry,
         thread_id=turn.thread_id,
         session_key=turn.session_key,
+        server=server,
+        user=user,
+        agent_row=row,
     )
     model_ref = (turn.default_model or "").strip() or None
     if (
@@ -339,6 +366,23 @@ async def prepare_dashboard_turn(
         else None,
     )
     inbound_content = content_parts_from_dashboard_turn(turn)
+    if server is not None:
+        from octop.infra.access.workspace_policy import WorkspacePolicy  # noqa: PLC0415
+
+        policy = WorkspacePolicy(server=server)
+        for part in inbound_content:
+            local_path = getattr(part, "local_path", None)
+            if not isinstance(local_path, str) or not local_path.strip():
+                continue
+            rel = local_path.strip().replace("\\", "/").lstrip("/")
+            access = policy.resolve_path(
+                agent_id=agent_id,
+                user=user,
+                as_user=None,
+                rel_path=rel,
+                thread_id=thread_id,
+            )
+            policy.assert_file(access, mode="read")
     inbound_attachments = inbound_attachments_from_parts(inbound_content)
     return PreparedDashboardTurn(
         thread_id=thread_id,
